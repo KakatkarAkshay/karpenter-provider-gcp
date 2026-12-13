@@ -129,6 +129,15 @@ type reproTemplate struct{}
 func (reproTemplate) Sync(context.Context) error               { return nil }
 func (reproTemplate) EnsureFallbackPool(context.Context) error { return nil }
 func (reproTemplate) SyncStatus(context.Context) (bool, error) { return true, nil }
+func (reproTemplate) GetSandboxPoolName(context.Context, v1alpha1.SandboxType) (string, error) {
+	return "", nil
+}
+func (reproTemplate) EnsureSandboxFallbackPool(context.Context, v1alpha1.SandboxType) error {
+	return nil
+}
+func (reproTemplate) GetSandboxTemplateMetadata(context.Context, v1alpha1.SandboxType) (*compute.Metadata, error) {
+	return nil, nil
+}
 func (reproTemplate) GetSourceTemplateMetadata(context.Context) (*compute.Metadata, error) {
 	return &compute.Metadata{Items: []*compute.MetadataItems{{
 		Key: metadata.KubeEnvKey,

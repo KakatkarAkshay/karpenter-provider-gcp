@@ -23,6 +23,7 @@ import (
 
 	"github.com/mitchellh/hashstructure/v2"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -32,6 +33,8 @@ import (
 // +kubebuilder:validation:XValidation:message="linuxNodeConfig.swapConfig.enabled conflicts with kubeletConfiguration.failSwapOn true: the kubelet does not start while swap is active",rule="!has(self.linuxNodeConfig) || !has(self.linuxNodeConfig.swapConfig) || !has(self.linuxNodeConfig.swapConfig.enabled) || !self.linuxNodeConfig.swapConfig.enabled || !has(self.kubeletConfiguration) || !has(self.kubeletConfiguration.failSwapOn) || !self.kubeletConfiguration.failSwapOn"
 // +kubebuilder:validation:XValidation:message="memorySwap.swapBehavior LimitedSwap requires kubeletConfiguration.failSwapOn to be explicitly set to false unless linuxNodeConfig.swapConfig is enabled",rule="!has(self.kubeletConfiguration) || !has(self.kubeletConfiguration.memorySwap) || !has(self.kubeletConfiguration.memorySwap.swapBehavior) || self.kubeletConfiguration.memorySwap.swapBehavior != 'LimitedSwap' || (has(self.linuxNodeConfig) && has(self.linuxNodeConfig.swapConfig) && has(self.linuxNodeConfig.swapConfig.enabled) && self.linuxNodeConfig.swapConfig.enabled) || (has(self.kubeletConfiguration.failSwapOn) && self.kubeletConfiguration.failSwapOn == false)"
 // +kubebuilder:validation:XValidation:message="linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib must be at most half of the boot disk sizeGiB",rule="!has(self.linuxNodeConfig) || !has(self.linuxNodeConfig.swapConfig) || !has(self.linuxNodeConfig.swapConfig.bootDiskProfile) || !has(self.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib) || !has(self.disks) || self.disks.all(d, !has(d.boot) || !d.boot || !has(d.sizeGiB) || 2 * self.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib <= d.sizeGiB)"
+// +kubebuilder:validation:XValidation:message="sandboxConfig type microvm requires advancedMachineFeatures.enableNestedVirtualization true",rule="!has(self.sandboxConfig) || self.sandboxConfig.type != 'microvm' || (has(self.advancedMachineFeatures) && has(self.advancedMachineFeatures.enableNestedVirtualization) && self.advancedMachineFeatures.enableNestedVirtualization)"
+// +kubebuilder:validation:XValidation:message="sandboxConfig type gvisor requires the ContainerOptimizedOS image family",rule="!has(self.sandboxConfig) || self.sandboxConfig.type != 'gvisor' || ((!has(self.imageFamily) || self.imageFamily == 'ContainerOptimizedOS') && self.imageSelectorTerms.all(t, !(has(t.family) && t.family.startsWith('Ubuntu')) && !(has(t.alias) && t.alias.startsWith('Ubuntu@'))))"
 // +kubebuilder:validation:XValidation:message="linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib must be at most 50GiB when the provider creates the default 100GiB boot disk",rule="!has(self.linuxNodeConfig) || !has(self.linuxNodeConfig.swapConfig) || !has(self.linuxNodeConfig.swapConfig.bootDiskProfile) || !has(self.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib) || (has(self.disks) && self.disks.exists(d, has(d.boot) && d.boot)) || self.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib <= 50"
 type GCENodeClassSpec struct {
 	// ServiceAccount is the GCP IAM service account email to assign to the instance
@@ -171,6 +174,17 @@ type GCENodeClassSpec struct {
 	// Ignored for non-GPU instance types.
 	// +optional
 	GPUSharingConfig *GPUSharingConfig `json:"gpuSharingConfig,omitempty"`
+	// SandboxConfig makes provisioned nodes GKE Sandbox nodes that run pods in the
+	// named sandbox runtime, gVisor or microVMs. Mirrors the GKE node pool sandbox_config field.
+	// Nodes carry the sandbox.gke.io/runtime label and NoSchedule taint GKE puts on
+	// sandbox nodes, so NodePools using this class must declare the same taint.
+	// The runtime is installed from the template of a GKE node pool with the same
+	// sandbox type; Karpenter creates `karpenter-fallback-<type>` when there is none.
+	// gvisor requires the ContainerOptimizedOS image family; microvm requires
+	// advancedMachineFeatures.enableNestedVirtualization, and its NodePools must be
+	// restricted to machine families that support nested virtualization.
+	// +optional
+	SandboxConfig *SandboxConfig `json:"sandboxConfig,omitempty"`
 	// LocalSsdMode exposes local SSDs as raw devices or kubelet ephemeral storage.
 	// +kubebuilder:default=RawBlock
 	// +optional
@@ -221,6 +235,25 @@ type GPUSharingConfig struct {
 	// +kubebuilder:validation:Maximum=48
 	// +required
 	MaxSharedClientsPerGPU int32 `json:"maxSharedClientsPerGPU"`
+}
+
+// SandboxType selects the sandbox runtime of GKE Sandbox nodes.
+// +kubebuilder:validation:Enum=gvisor;microvm
+type SandboxType string
+
+const (
+	// SandboxTypeGVisor runs pods in gVisor, a user-space kernel.
+	SandboxTypeGVisor SandboxType = "gvisor"
+	// SandboxTypeMicroVM runs each pod in a Kata Containers microVM on Cloud Hypervisor.
+	SandboxTypeMicroVM SandboxType = "microvm"
+)
+
+// SandboxConfig configures GKE Sandbox on provisioned nodes.
+type SandboxConfig struct {
+	// Type is the sandbox runtime. It is also the name of the GKE RuntimeClass that
+	// selects it and the value of the sandbox.gke.io/runtime node label and taint.
+	// +required
+	Type SandboxType `json:"type"`
 }
 
 // VirtualNIC configures the Google Virtual NIC (gVNIC) feature, matching GKE VirtualNIC.
@@ -813,6 +846,24 @@ func (s GPUSharingStrategy) GKEValue() string {
 	default:
 		return ""
 	}
+}
+
+// GKEValue returns the sandbox type as the GKE node pool API spells it.
+func (t SandboxType) GKEValue() string {
+	switch t {
+	case SandboxTypeGVisor:
+		return "GVISOR"
+	case SandboxTypeMicroVM:
+		return "MICROVM"
+	default:
+		return ""
+	}
+}
+
+// Taint returns the taint GKE puts on sandbox nodes; the RuntimeClass of the
+// sandbox runtime tolerates it.
+func (c *SandboxConfig) Taint() corev1.Taint {
+	return corev1.Taint{Key: LabelGKESandboxRuntime, Value: string(c.Type), Effect: corev1.TaintEffectNoSchedule}
 }
 
 // PodSubnetRangeNames returns the NodeClass-configured pod secondary range names.

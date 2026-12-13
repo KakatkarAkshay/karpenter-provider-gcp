@@ -56,6 +56,7 @@ func init() {
 		LabelGKECPUScalingLevel,
 		LabelGKEGPUSharingStrategy,
 		LabelGKEMaxSharedClientsPerGPU,
+		LabelGKESandboxRuntime,
 	)
 	karpv1.WellKnownLabels = karpv1.WellKnownLabels.Insert(disktype.AllLabels()...)
 }
@@ -151,6 +152,9 @@ var (
 	// Corresponds to GCENodeClass.spec.gpuSharingConfig.
 	LabelGKEGPUSharingStrategy     = "cloud.google.com/gke-gpu-sharing-strategy"
 	LabelGKEMaxSharedClientsPerGPU = "cloud.google.com/gke-max-shared-clients-per-gpu"
+	// LabelGKESandboxRuntime is the label and taint key GKE puts on GKE Sandbox nodes; the
+	// gvisor RuntimeClass selects and tolerates it. Corresponds to GCENodeClass.spec.sandboxConfig.
+	LabelGKESandboxRuntime = "sandbox.gke.io/runtime"
 
 	LabelNodeClass                           = apis.Group + "/gcenodeclass"
 	LabelTopologyZoneID                      = "topology.k8s.gcp/zone-id"

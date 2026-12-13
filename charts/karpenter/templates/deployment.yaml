@@ -132,6 +132,11 @@ spec:
             - name: DEFAULT_NODEPOOL_TEMPLATE_NAME
               value: "{{ . }}"
             {{- end }}
+            {{- with .Values.controller.settings.sandboxNodePoolTemplateNames }}
+            {{- $pools := . }}
+            - name: SANDBOX_NODEPOOL_TEMPLATE_NAMES
+              value: "{{ range $i, $type := keys $pools | sortAlpha }}{{ if $i }},{{ end }}{{ $type }}={{ index $pools $type }}{{ end }}"
+            {{- end }}
             {{- with .Values.controller.settings.defaultNodepoolServiceAccount }}
             - name: DEFAULT_NODEPOOL_SERVICE_ACCOUNT
               value: "{{ . }}"

@@ -225,6 +225,7 @@ _Appears in:_
 | `autoGPUTaint` _boolean_ | AutoGPUTaint, when true, automatically applies nvidia.com/gpu=present:NoSchedule<br />to any GPU node at provisioning time, regardless of the NodePool configuration.<br />Disabled by default to preserve backward compatibility. |  | Optional: \{\} <br /> |
 | `gpuDriverVersion` _string_ | GPUDriverVersion controls which NVIDIA driver version GKE installs on GPU nodes.<br />Mirrors the GKE node pool gpu_driver_installation_config.gpu_driver_version field.<br />Valid values: "default" (GKE-recommended stable), "latest" (newest, COS only),<br />"disabled" (skip automatic installation).<br />Ignored for non-GPU instance types. | default | Enum: [default latest disabled] <br />Optional: \{\} <br /> |
 | `gpuSharingConfig` _[GPUSharingConfig](#gpusharingconfig)_ | GPUSharingConfig lets multiple containers share each physical GPU.<br />Mirrors the GKE node pool guest_accelerator.gpu_sharing_config field.<br />Ignored for non-GPU instance types. |  | Optional: \{\} <br /> |
+| `sandboxConfig` _[SandboxConfig](#sandboxconfig)_ | SandboxConfig makes provisioned nodes GKE Sandbox nodes that run pods in the<br />named sandbox runtime, gVisor or microVMs. Mirrors the GKE node pool sandbox_config field.<br />Nodes carry the sandbox.gke.io/runtime label and NoSchedule taint GKE puts on<br />sandbox nodes, so NodePools using this class must declare the same taint.<br />The runtime is installed from the template of a GKE node pool with the same<br />sandbox type; Karpenter creates `karpenter-fallback-<type>` when there is none.<br />gvisor requires the ContainerOptimizedOS image family; microvm requires<br />advancedMachineFeatures.enableNestedVirtualization, and its NodePools must be<br />restricted to machine families that support nested virtualization. |  | Optional: \{\} <br /> |
 | `localSsdMode` _[LocalSSDMode](#localssdmode)_ | LocalSsdMode exposes local SSDs as raw devices or kubelet ephemeral storage. | RawBlock | Enum: [RawBlock Ephemeral] <br />Optional: \{\} <br /> |
 | `preemptionNoticeDuration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#duration-v1-meta)_ | PreemptionNoticeDuration is how long before shutdown GCE flips the<br />instance/preempted metadata key on a Spot VM. Unset (the default) gives no advance<br />notice: the key flips at the same moment the ACPI G2 Soft Off signal is sent.<br />"120s" gives a two-minute warning, letting Karpenter start draining before shutdown.<br />GCE currently accepts up to two minutes.<br />Only applies to Spot capacity; ignored for on-demand nodes.<br />Reading the notice requires an agent on the node that watches the metadata key<br />and sets the GCESpotPreempting condition — see docs/spot-preemption.md. |  | Pattern: `^([0-9]+(s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 
@@ -496,6 +497,40 @@ _Validation:_
 _Appears in:_
 - [GCENodeClassSpec](#gcenodeclassspec)
 
+
+
+#### SandboxConfig
+
+
+
+SandboxConfig configures GKE Sandbox on provisioned nodes.
+
+
+
+_Appears in:_
+- [GCENodeClassSpec](#gcenodeclassspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `type` _[SandboxType](#sandboxtype)_ | Type is the sandbox runtime. It is also the name of the GKE RuntimeClass that<br />selects it and the value of the sandbox.gke.io/runtime node label and taint. |  | Enum: [gvisor microvm] <br />Required: \{\} <br /> |
+
+
+#### SandboxType
+
+_Underlying type:_ _string_
+
+SandboxType selects the sandbox runtime of GKE Sandbox nodes.
+
+_Validation:_
+- Enum: [gvisor microvm]
+
+_Appears in:_
+- [SandboxConfig](#sandboxconfig)
+
+| Field | Description |
+| --- | --- |
+| `gvisor` | SandboxTypeGVisor runs pods in gVisor, a user-space kernel.<br /> |
+| `microvm` | SandboxTypeMicroVM runs each pod in a Kata Containers microVM on Cloud Hypervisor.<br /> |
 
 
 #### SecondaryBootDiskMode

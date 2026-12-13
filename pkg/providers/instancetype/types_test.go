@@ -674,7 +674,7 @@ func TestComputeRequirementsIncludesDiskTypeCompatibility(t *testing.T) {
 			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-central1-a"),
 			scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeOnDemand),
 		),
-	}}, "us-central1", 0, nil)
+	}}, "us-central1", 0, nil, nil)
 
 	assert.Equal(t, corev1.NodeSelectorOpIn, requirements.Get("disk-type.gke.io/pd-balanced").Operator())
 	assert.Equal(t, []string{"true"}, requirements.Get("disk-type.gke.io/pd-balanced").Values())
@@ -702,7 +702,7 @@ func TestComputeRequirementsRejectsPersistentDiskOnHyperdiskOnlyFamilies(t *test
 				Name:      lo.ToPtr(name),
 				GuestCpus: lo.ToPtr[int32](4),
 				MemoryMb:  lo.ToPtr[int32](16384),
-			}, nil, "us-central1", 0, nil)
+			}, nil, "us-central1", 0, nil, nil)
 
 			for _, diskType := range []string{"pd-balanced", "pd-ssd"} {
 				label := "disk-type.gke.io/" + diskType
@@ -726,7 +726,7 @@ func TestZ4DDiskTypeRequirements(t *testing.T) {
 		GuestCpus:        lo.ToPtr[int32](8),
 		MemoryMb:         lo.ToPtr[int32](64512),
 		BundledLocalSsds: &computepb.BundledLocalSsds{PartitionCount: lo.ToPtr[int32](1)},
-	}, nil, "us-central1", 1, nil)
+	}, nil, "us-central1", 1, nil, nil)
 
 	require.Equal(t, []string{"1"}, requirements.Get(v1alpha1.LabelInstanceLocalSsdCount).Values())
 	for _, diskType := range []string{"hyperdisk-balanced", "hyperdisk-balanced-high-availability", "hyperdisk-extreme", "hyperdisk-throughput", "hyperdisk-ml"} {
@@ -764,7 +764,7 @@ func TestZ4MRequirements(t *testing.T) {
 				Name: lo.ToPtr(tc.shape), GuestCpus: lo.ToPtr(tc.cpus), MemoryMb: lo.ToPtr(tc.memoryMiB),
 				Architecture:     lo.ToPtr("X86_64"),
 				BundledLocalSsds: &computepb.BundledLocalSsds{PartitionCount: lo.ToPtr(tc.partitions)},
-			}, nil, "us-central1", int(tc.partitions), nil)
+			}, nil, "us-central1", int(tc.partitions), nil, nil)
 
 			require.Equal(t, []string{"amd64"}, requirements.Get(corev1.LabelArchStable).Values())
 			require.Equal(t, []string{"z4m"}, requirements.Get(v1alpha1.LabelInstanceFamily).Values())
@@ -1294,7 +1294,8 @@ func TestComputeRequirements(t *testing.T) {
 			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelInstanceBareMetal, corev1.NodeSelectorOpIn, "false"))
 			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelGKEGPUSharingStrategy, corev1.NodeSelectorOpDoesNotExist))
 			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelGKEMaxSharedClientsPerGPU, corev1.NodeSelectorOpDoesNotExist))
-			got := computeRequirements(tt.mt, tt.offerings, tt.region, tt.ssdCount, nil)
+			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelGKESandboxRuntime, corev1.NodeSelectorOpDoesNotExist))
+			got := computeRequirements(tt.mt, tt.offerings, tt.region, tt.ssdCount, nil, nil)
 
 			// Validate keys present in got
 			for key := range got {
@@ -1825,4 +1826,44 @@ func TestListFailsWhenFirstRefreshFails(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("List hung after the first refresh failed")
 	}
+}
+
+func TestListGKESandboxRequirement(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	p := newTestProvider()
+	gvisor := &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{
+		SandboxConfig: &v1alpha1.SandboxConfig{Type: v1alpha1.SandboxTypeGVisor},
+	}}
+	runtimeClassSelector := scheduling.NewRequirements(
+		scheduling.NewRequirement(v1alpha1.LabelGKESandboxRuntime, corev1.NodeSelectorOpIn, "gvisor"),
+	)
+
+	sandboxed, err := p.List(ctx, gvisor)
+	require.NoError(t, err)
+	require.NotEmpty(t, sandboxed)
+	plain, err := p.List(ctx, &v1alpha1.GCENodeClass{})
+	require.NoError(t, err)
+	require.NotEmpty(t, plain)
+
+	for _, it := range sandboxed {
+		require.Equal(t, []string{"gvisor"}, it.Requirements.Get(v1alpha1.LabelGKESandboxRuntime).Values(), it.Name)
+		require.NoError(t, it.Requirements.Compatible(runtimeClassSelector), it.Name)
+	}
+	for _, it := range plain {
+		require.Equal(t, corev1.NodeSelectorOpDoesNotExist, it.Requirements.Get(v1alpha1.LabelGKESandboxRuntime).Operator(), it.Name)
+		require.Error(t, it.Requirements.Compatible(runtimeClassSelector), it.Name)
+	}
+	assert.Equal(t, 2, p.staticInstanceTypesCache.ItemCount(),
+		"sandboxConfig must produce a separate static cache entry")
+
+	microVM, err := p.List(ctx, &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{
+		SandboxConfig: &v1alpha1.SandboxConfig{Type: v1alpha1.SandboxTypeMicroVM},
+	}})
+	require.NoError(t, err)
+	require.NotEmpty(t, microVM)
+	for _, it := range microVM {
+		require.Equal(t, []string{"microvm"}, it.Requirements.Get(v1alpha1.LabelGKESandboxRuntime).Values(), it.Name)
+		require.Error(t, it.Requirements.Compatible(runtimeClassSelector), "a gvisor pod must not land on a microVM node: %s", it.Name)
+	}
+	assert.Equal(t, 3, p.staticInstanceTypesCache.ItemCount(), "each sandbox type has its own static cache entry")
 }

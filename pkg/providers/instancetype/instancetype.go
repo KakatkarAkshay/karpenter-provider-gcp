@@ -115,6 +115,7 @@ type staticInstanceType struct {
 	densityAware *cloudprovider.InstanceType
 	ssdCount     int
 	gpuSharing   *v1alpha1.GPUSharingConfig
+	sandbox      *v1alpha1.SandboxConfig
 }
 
 func NewDefaultProvider(ctx context.Context, authOptions *auth.Credential, pricingProvider pricing.Provider,
@@ -216,7 +217,8 @@ func (p *DefaultProvider) getStaticInstanceTypes(ctx context.Context, nodeClass 
 	// uses, and the image family decides that formula's base overhead, so both
 	// identify the cached shapes. Zero keeps the earlier formula for every type.
 	densityBase := densityAwareBaseOverheadMiB(nodeClass)
-	key := fmt.Sprintf("%d-%d-%d-%s-%d-%d-%d-%d", atomic.LoadUint64(&p.instanceTypesSeqNum), kcHash, disksHash, nodeClass.Spec.LocalSsdMode, gpuSharingHash, threadsPerCore, swapHash, densityBase)
+	sandboxHash, _ := hashstructure.Hash(nodeClass.Spec.SandboxConfig, hashstructure.FormatV2, nil)
+	key := fmt.Sprintf("%d-%d-%d-%s-%d-%d-%d-%d-%d", atomic.LoadUint64(&p.instanceTypesSeqNum), kcHash, disksHash, nodeClass.Spec.LocalSsdMode, gpuSharingHash, threadsPerCore, swapHash, densityBase, sandboxHash)
 
 	if item, ok := p.staticInstanceTypesCache.Get(key); ok {
 		return item.([]staticInstanceType), nil
@@ -254,7 +256,7 @@ func newStaticInstanceTypeVariants(ctx context.Context, mt *computepb.MachineTyp
 	if it == nil {
 		return staticInstanceType{}, false
 	}
-	static := staticInstanceType{machineType: mt, instanceType: it, ssdCount: ssdCount, gpuSharing: nodeClass.Spec.GPUSharingConfig}
+	static := staticInstanceType{machineType: mt, instanceType: it, ssdCount: ssdCount, gpuSharing: nodeClass.Spec.GPUSharingConfig, sandbox: nodeClass.Spec.SandboxConfig}
 	if densityBase > 0 {
 		static.densityAware = newStaticInstanceType(ctx, mt, nodeClass, ssdCount, reservationFormula{densityBaseOverheadMiB: densityBase})
 	}
@@ -271,7 +273,7 @@ func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTyp
 			continue
 		}
 
-		requirements := computeRequirements(cached.machineType, offerings, p.authOptions.Region, cached.ssdCount, cached.gpuSharing)
+		requirements := computeRequirements(cached.machineType, offerings, p.authOptions.Region, cached.ssdCount, cached.gpuSharing, cached.sandbox)
 		static := cached.instanceType
 		if cached.densityAware != nil && usesDensityAwareReservation(images, requirements) {
 			static = cached.densityAware

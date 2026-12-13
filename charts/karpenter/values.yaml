@@ -183,6 +183,12 @@ controller:
     # exclusively and returns an error if it is not RUNNING. Leave empty to use automatic discovery
     # (default-pool → first alphabetical RUNNING pool → fallback karpenter-fallback creation).
     defaultNodePoolTemplateName: ""
+    # -- Pin, per GKE Sandbox type, the GKE node pool whose template supplies the sandbox runtime
+    # for GCENodeClasses with spec.sandboxConfig, e.g. `{gvisor: my-gvisor-pool, microvm: my-microvm-pool}`. Corresponds to the
+    # SANDBOX_NODEPOOL_TEMPLATE_NAMES env var. A pinned pool must be RUNNING and of that sandbox type.
+    # Leave a type out to use automatic discovery (first alphabetical RUNNING pool of the type →
+    # fallback `karpenter-fallback-<type>` creation once a NodePool uses the type).
+    sandboxNodePoolTemplateNames: {}
     # -- Default GCP service account email to attach to provisioned nodes. When set, overrides the
     # Compute Engine default SA. Corresponds to the DEFAULT_NODEPOOL_SERVICE_ACCOUNT env var.
     # Recommended: set to a dedicated SA with roles/container.nodeServiceAccount.

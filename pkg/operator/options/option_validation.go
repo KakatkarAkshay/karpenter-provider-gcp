@@ -16,9 +16,12 @@ package options
 
 import (
 	"fmt"
+	"regexp"
 	"time"
 
 	"go.uber.org/multierr"
+
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 )
 
 func (o *Options) Validate() error {
@@ -29,7 +32,23 @@ func (o *Options) Validate() error {
 		validatePositiveDuration(ipSpaceExhaustedTTLFlagName, o.IPSpaceExhaustedTTL),
 		validatePositiveDuration(unsupportedConfigurationTTLFlagName, o.UnsupportedConfigurationTTL),
 		validatePositiveDuration(launchTimeoutFlagName, o.LaunchTimeout),
+		o.validateSandboxNodePoolTemplateNames(),
 	)
+}
+
+var nodePoolNamePattern = regexp.MustCompile(`^[a-z]([-a-z0-9]{0,38}[a-z0-9])?$`)
+
+func (o *Options) validateSandboxNodePoolTemplateNames() error {
+	var errs error
+	for sandboxType, pool := range o.SandboxNodePoolTemplateNames {
+		if sandboxType.GKEValue() == "" {
+			errs = multierr.Append(errs, fmt.Errorf("%s has unknown sandbox type %q, must be one of: %s, %s", sandboxNodePoolTemplateNamesFlagName, sandboxType, v1alpha1.SandboxTypeGVisor, v1alpha1.SandboxTypeMicroVM))
+		}
+		if !nodePoolNamePattern.MatchString(pool) {
+			errs = multierr.Append(errs, fmt.Errorf("%s has invalid node pool name %q for sandbox type %q", sandboxNodePoolTemplateNamesFlagName, pool, sandboxType))
+		}
+	}
+	return errs
 }
 
 func (o *Options) validateQuotaExceededTTL() error {

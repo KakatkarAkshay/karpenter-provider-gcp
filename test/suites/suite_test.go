@@ -41,6 +41,7 @@ import (
 	_ "github.com/karpenter-gcp/karpenter-provider-gcp/test/suites/networking"
 	_ "github.com/karpenter-gcp/karpenter-provider-gcp/test/suites/provisioning"
 	_ "github.com/karpenter-gcp/karpenter-provider-gcp/test/suites/repair"
+	_ "github.com/karpenter-gcp/karpenter-provider-gcp/test/suites/sandbox"
 	_ "github.com/karpenter-gcp/karpenter-provider-gcp/test/suites/storage"
 	_ "github.com/karpenter-gcp/karpenter-provider-gcp/test/suites/threads-per-core"
 )

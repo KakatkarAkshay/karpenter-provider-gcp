@@ -850,6 +850,29 @@ spec:
                 - message: invalid resourceManagerTags key
                   rule: self.all(k, k.matches('^tagKeys/[0-9]+$') || (!k.startsWith('tagKeys/')
                     && k.matches('^[^/]+/[^/]+$')))
+              sandboxConfig:
+                description: |-
+                  SandboxConfig makes provisioned nodes GKE Sandbox nodes that run pods in the
+                  named sandbox runtime, gVisor or microVMs. Mirrors the GKE node pool sandbox_config field.
+                  Nodes carry the sandbox.gke.io/runtime label and NoSchedule taint GKE puts on
+                  sandbox nodes, so NodePools using this class must declare the same taint.
+                  The runtime is installed from the template of a GKE node pool with the same
+                  sandbox type; Karpenter creates `karpenter-fallback-<type>` when there is none.
+                  gvisor requires the ContainerOptimizedOS image family; microvm requires
+                  advancedMachineFeatures.enableNestedVirtualization, and its NodePools must be
+                  restricted to machine families that support nested virtualization.
+                properties:
+                  type:
+                    description: |-
+                      Type is the sandbox runtime. It is also the name of the GKE RuntimeClass that
+                      selects it and the value of the sandbox.gke.io/runtime node label and taint.
+                    enum:
+                    - gvisor
+                    - microvm
+                    type: string
+                required:
+                - type
+                type: object
               serviceAccount:
                 description: ServiceAccount is the GCP IAM service account email to
                   assign to the instance
@@ -932,6 +955,17 @@ spec:
                 || !has(self.disks) || self.disks.all(d, !has(d.boot) || !d.boot ||
                 !has(d.sizeGiB) || 2 * self.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib
                 <= d.sizeGiB)'
+            - message: sandboxConfig type microvm requires advancedMachineFeatures.enableNestedVirtualization
+                true
+              rule: '!has(self.sandboxConfig) || self.sandboxConfig.type != ''microvm''
+                || (has(self.advancedMachineFeatures) && has(self.advancedMachineFeatures.enableNestedVirtualization)
+                && self.advancedMachineFeatures.enableNestedVirtualization)'
+            - message: sandboxConfig type gvisor requires the ContainerOptimizedOS
+                image family
+              rule: '!has(self.sandboxConfig) || self.sandboxConfig.type != ''gvisor''
+                || ((!has(self.imageFamily) || self.imageFamily == ''ContainerOptimizedOS'')
+                && self.imageSelectorTerms.all(t, !(has(t.family) && t.family.startsWith(''Ubuntu''))
+                && !(has(t.alias) && t.alias.startsWith(''Ubuntu@''))))'
             - message: linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib must
                 be at most 50GiB when the provider creates the default 100GiB boot
                 disk

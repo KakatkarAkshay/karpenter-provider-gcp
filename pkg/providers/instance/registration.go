@@ -35,7 +35,8 @@ const UninitializedTaintKey = "node.cloudprovider.kubernetes.io/uninitialized"
 // NodeRegistrationTaints returns the taints a Node created for a launched
 // instance carries before core registers it: the same launch taints the VM's
 // kubelet would register with (unregistered, plus the GPU taint when the
-// NodeClass asks for one on a GPU instance) and the uninitialized taint.
+// NodeClass asks for one on a GPU instance, plus the sandbox taint on a GKE
+// Sandbox instance) and the uninitialized taint.
 // kubeLabels is the instance's kube-labels item; GPU instances are the ones
 // that carry the GPU driver version label.
 func NodeRegistrationTaints(nodeClass *v1alpha1.GCENodeClass, kubeLabels map[string]string) []corev1.Taint {
@@ -45,6 +46,9 @@ func NodeRegistrationTaints(nodeClass *v1alpha1.GCENodeClass, kubeLabels map[str
 	}
 	if _, isGPU := kubeLabels[v1alpha1.LabelGKEGPUDriverVersion]; isGPU {
 		taints = append(taints, gpuTaints(nodeClass)...)
+	}
+	if runtime, sandboxed := kubeLabels[v1alpha1.LabelGKESandboxRuntime]; sandboxed {
+		taints = append(taints, (&v1alpha1.SandboxConfig{Type: v1alpha1.SandboxType(runtime)}).Taint())
 	}
 	return taints
 }

@@ -19,6 +19,7 @@ package metadata
 import (
 	"encoding/json"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -149,6 +150,16 @@ func (m *InstanceMetadata) GetKubeEnvEntry(key string) (string, bool) {
 	}
 	value, ok := m.kubeEnv.entries[key]
 	return value, ok
+}
+
+// KubeEnvKeys returns the kube-env entry keys in sorted order, KUBELET_ARGS excluded.
+func (m *InstanceMetadata) KubeEnvKeys() []string {
+	if m == nil {
+		return nil
+	}
+	keys := slices.Collect(maps.Keys(m.kubeEnv.entries))
+	sort.Strings(keys)
+	return keys
 }
 
 func (m *InstanceMetadata) SetKubeEnvEntry(key, value string) {

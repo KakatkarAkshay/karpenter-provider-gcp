@@ -59,17 +59,9 @@ func (p *DefaultProvider) GetSourceTemplateMetadata(ctx context.Context) (*compu
 		return nil, fmt.Errorf("getting source pool name: %w", err)
 	}
 
-	template, err := p.resolveTemplateFromNodePool(ctx, sourcePoolName)
+	template, err := p.resolvePoolTemplate(ctx, sourcePoolName)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "cannot resolve the instance template from the node pool, falling back to a label scan",
-			"pool", sourcePoolName)
-		if template, err = p.resolveTemplateByLabelScan(ctx, sourcePoolName); err != nil {
-			return nil, err
-		}
-	}
-
-	if template.Properties == nil || template.Properties.Metadata == nil {
-		return nil, fmt.Errorf("instance template %q for node pool %q has no metadata", template.Name, sourcePoolName)
+		return nil, err
 	}
 
 	p.mu.Lock()
@@ -91,6 +83,22 @@ func (p *DefaultProvider) GetSourceTemplateMetadata(ctx context.Context) (*compu
 	}
 
 	return template.Properties.Metadata, nil
+}
+
+// resolvePoolTemplate returns the instance template the node pool is running, with metadata.
+func (p *DefaultProvider) resolvePoolTemplate(ctx context.Context, poolName string) (*compute.InstanceTemplate, error) {
+	template, err := p.resolveTemplateFromNodePool(ctx, poolName)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "cannot resolve the instance template from the node pool, falling back to a label scan",
+			"pool", poolName)
+		if template, err = p.resolveTemplateByLabelScan(ctx, poolName); err != nil {
+			return nil, err
+		}
+	}
+	if template.Properties == nil || template.Properties.Metadata == nil {
+		return nil, fmt.Errorf("instance template %q for node pool %q has no metadata", template.Name, poolName)
+	}
+	return template, nil
 }
 
 // resolveTemplateFromNodePool walks NodePool -> managed instance groups -> instance template to

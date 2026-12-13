@@ -1395,6 +1395,13 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 	patchHugepagesKubeEnv(target, nodeClass)
 	patchSwapKubeEnv(target, nodeClass, swapGiB)
 	patchGPUSharingKubeEnv(target, nodeClass, isGPUInstance)
+	sandboxSource, err := p.sandboxSourceMetadata(ctx, nodeClass)
+	if err != nil {
+		return nil, err
+	}
+	if err := patchSandboxKubeEnv(target, nodeClass.Spec.SandboxConfig, sandboxSource); err != nil {
+		return nil, err
+	}
 	var kubeReservedMemory string
 	target.UpdateKubeletConfig(func(config *kubeletconfig.KubeletConfiguration) {
 		applyInstanceTypeKubeReserved(config, instanceType)
@@ -1446,6 +1453,11 @@ func (p *DefaultProvider) buildTargetMetadata(ctx context.Context, target *metad
 	for _, taint := range gpuTaints {
 		target.AppendNodeTaint(taint)
 	}
+	if sandbox := nodeClass.Spec.SandboxConfig; sandbox != nil {
+		target.SetKubeLabel(v1alpha1.LabelGKESandboxRuntime, string(sandbox.Type))
+		target.SetRegistrationNodeLabel(v1alpha1.LabelGKESandboxRuntime, string(sandbox.Type))
+		target.AppendNodeTaint(sandbox.Taint())
+	}
 
 	diskLabels, ok := disktype.LabelsForInstanceType(instanceType.Name)
 	if !ok {
@@ -1455,6 +1467,17 @@ func (p *DefaultProvider) buildTargetMetadata(ctx context.Context, target *metad
 		target.SetKubeLabel(key, value)
 		target.SetRegistrationNodeLabel(key, value)
 	}
+}
+
+func (p *DefaultProvider) sandboxSourceMetadata(ctx context.Context, nodeClass *v1alpha1.GCENodeClass) (*compute.Metadata, error) {
+	if nodeClass.Spec.SandboxConfig == nil {
+		return nil, nil
+	}
+	sandboxSource, err := p.nodePoolTemplateProvider.GetSandboxTemplateMetadata(ctx, nodeClass.Spec.SandboxConfig.Type)
+	if err != nil {
+		return nil, fmt.Errorf("getting sandbox node pool template metadata: %w", err)
+	}
+	return sandboxSource, nil
 }
 
 // Local SSD metadata consumed by the GKE bootstrapper.

@@ -53,7 +53,7 @@ func NewInstanceType(ctx context.Context, mt *computepb.MachineType, nodeClass *
 	if it == nil {
 		return nil
 	}
-	it.Requirements = computeRequirements(mt, offerings, region, ssdCount, nodeClass.Spec.GPUSharingConfig)
+	it.Requirements = computeRequirements(mt, offerings, region, ssdCount, nodeClass.Spec.GPUSharingConfig, nodeClass.Spec.SandboxConfig)
 	it.Offerings = offerings
 	return it
 }
@@ -206,8 +206,17 @@ func newStaticInstanceType(ctx context.Context, mt *computepb.MachineType, nodeC
 	return it
 }
 
+// sandboxRequirement keeps pods that select a sandbox runtime, as RuntimeClass
+// scheduling does, off every node class that does not run it.
+func sandboxRequirement(sandbox *v1alpha1.SandboxConfig) *scheduling.Requirement {
+	if sandbox == nil {
+		return scheduling.NewRequirement(v1alpha1.LabelGKESandboxRuntime, corev1.NodeSelectorOpDoesNotExist)
+	}
+	return scheduling.NewRequirement(v1alpha1.LabelGKESandboxRuntime, corev1.NodeSelectorOpIn, string(sandbox.Type))
+}
+
 //nolint:gocyclo
-func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offerings, region string, ssdCount int, gpuSharing *v1alpha1.GPUSharingConfig) scheduling.Requirements {
+func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offerings, region string, ssdCount int, gpuSharing *v1alpha1.GPUSharingConfig, sandbox *v1alpha1.SandboxConfig) scheduling.Requirements {
 	requirements := scheduling.NewRequirements(
 		// Well Known Upstream
 		scheduling.NewRequirement(corev1.LabelInstanceTypeStable, corev1.NodeSelectorOpIn, lo.FromPtr(mt.Name)),
@@ -241,6 +250,7 @@ func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offe
 		scheduling.NewRequirement(v1alpha1.LabelGKEMaxSharedClientsPerGPU, corev1.NodeSelectorOpDoesNotExist),
 	)
 	requirements.Add(localSSDCountRequirement(ssdCount))
+	requirements.Add(sandboxRequirement(sandbox))
 	for _, label := range disktype.AllLabels() {
 		requirements.Add(scheduling.NewRequirement(label, corev1.NodeSelectorOpDoesNotExist))
 	}
