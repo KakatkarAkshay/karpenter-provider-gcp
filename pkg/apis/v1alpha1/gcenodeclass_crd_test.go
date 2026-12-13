@@ -619,3 +619,61 @@ func TestGCENodeClassCRDSysctls(t *testing.T) {
 		require.False(t, value.MatchString(rejected), "%q", rejected)
 	}
 }
+
+func TestGCENodeClassCRDSandboxConfig(t *testing.T) {
+	sandbox := specSchema(t).Properties["sandboxConfig"]
+	require.Equal(t, []string{"type"}, sandbox.Required)
+	var types []string
+	for _, value := range sandbox.Properties["type"].Enum {
+		types = append(types, string(value.Raw))
+	}
+	require.Equal(t, []string{`"gvisor"`, `"microvm"`}, types)
+
+	gvisor := map[string]any{"type": "gvisor"}
+	const message = "sandboxConfig type gvisor requires the ContainerOptimizedOS image family"
+	for name, terms := range map[string][]any{
+		"COS alias":          {map[string]any{"alias": "ContainerOptimizedOS@latest"}},
+		"COS family channel": {map[string]any{"family": "ContainerOptimizedOS", "channel": "cluster"}},
+		"image id":           {map[string]any{"id": "projects/gke-node-images/global/images/gke-cos"}},
+	} {
+		t.Run("admits "+name, func(t *testing.T) {
+			requireAdmitted(t, map[string]any{"sandboxConfig": gvisor, "imageSelectorTerms": terms})
+		})
+	}
+	for name, spec := range map[string]map[string]any{
+		"Ubuntu alias":        {"imageSelectorTerms": []any{map[string]any{"alias": "Ubuntu@latest"}}},
+		"Ubuntu family":       {"imageSelectorTerms": []any{map[string]any{"family": "Ubuntu", "version": "latest"}}},
+		"Ubuntu2404 family":   {"imageSelectorTerms": []any{map[string]any{"family": "Ubuntu2404", "version": "latest"}}},
+		"Ubuntu image family": {"imageFamily": "Ubuntu", "imageSelectorTerms": []any{map[string]any{"id": "projects/p/global/images/i"}}},
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			spec["sandboxConfig"] = gvisor
+			requireRejected(t, spec, message)
+		})
+	}
+	requireAdmitted(t, map[string]any{"imageSelectorTerms": []any{map[string]any{"alias": "Ubuntu@latest"}}})
+}
+
+func TestGCENodeClassCRDMicroVMSandboxConfig(t *testing.T) {
+	microVM := map[string]any{"type": "microvm"}
+	nested := map[string]any{"enableNestedVirtualization": true}
+	cos := []any{map[string]any{"alias": "ContainerOptimizedOS@latest"}}
+	const message = "sandboxConfig type microvm requires advancedMachineFeatures.enableNestedVirtualization true"
+
+	requireAdmitted(t, map[string]any{"sandboxConfig": microVM, "advancedMachineFeatures": nested, "imageSelectorTerms": cos})
+	requireAdmitted(t, map[string]any{"sandboxConfig": microVM, "advancedMachineFeatures": nested,
+		"imageSelectorTerms": []any{map[string]any{"alias": "Ubuntu@latest"}}})
+	for name, features := range map[string]map[string]any{
+		"unset":   nil,
+		"false":   {"enableNestedVirtualization": false},
+		"omitted": {"threadsPerCore": int64(1)},
+	} {
+		t.Run("rejects nested virtualization "+name, func(t *testing.T) {
+			spec := map[string]any{"sandboxConfig": microVM, "imageSelectorTerms": cos}
+			if features != nil {
+				spec["advancedMachineFeatures"] = features
+			}
+			requireRejected(t, spec, message)
+		})
+	}
+}

@@ -22,41 +22,45 @@ import (
 	"os"
 	"time"
 
+	cliflag "k8s.io/component-base/cli/flag"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/env"
 
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils"
 )
 
 const (
-	projectIDEnvVarName                   = "PROJECT_ID"
-	projectIDFlagName                     = "project-id"
-	clusterLocationEnvVarName             = "CLUSTER_LOCATION"
-	clusterLocationFlagName               = "cluster-location"
-	nodeLocationEnvVarName                = "NODE_LOCATION"
-	nodeLocationFlagName                  = "node-location"
-	gkeClusterNameEnvVarName              = "CLUSTER_NAME"
-	gkeClusterFlagName                    = "cluster-name"
-	vmMemoryOverheadPercentEnvVarName     = "VM_MEMORY_OVERHEAD_PERCENT"
-	vmMemoryOverheadPercentFlagName       = "vm-memory-overhead-percent"
-	gkeEnableInterruption                 = "INTERRUPTION"
-	GCPAuth                               = "GOOGLE_APPLICATION_CREDENTIALS"
-	nodePoolServiceAccountEnvVarName      = "DEFAULT_NODEPOOL_SERVICE_ACCOUNT"
-	nodePoolServiceAccountFlagName        = "default-nodepool-service-account"
-	defaultNodePoolTemplateNameEnvVarName = "DEFAULT_NODEPOOL_TEMPLATE_NAME"
-	defaultNodePoolTemplateNameFlagName   = "default-nodepool-template-name"
-	quotaExceededTTLEnvVarName            = "QUOTA_EXCEEDED_TTL"
-	quotaExceededTTLFlagName              = "quota-exceeded-ttl"
-	telemetryEnvVarName                   = "TELEMETRY"
-	telemetryFlagName                     = "telemetry"
-	stockoutTTLEnvVarName                 = "STOCKOUT_TTL"
-	stockoutTTLFlagName                   = "stockout-ttl"
-	ipSpaceExhaustedTTLEnvVarName         = "IP_SPACE_EXHAUSTED_TTL"
-	ipSpaceExhaustedTTLFlagName           = "ip-space-exhausted-ttl"
-	unsupportedConfigurationTTLEnvVarName = "UNSUPPORTED_CONFIGURATION_TTL"
-	unsupportedConfigurationTTLFlagName   = "unsupported-configuration-ttl"
-	launchTimeoutEnvVarName               = "LAUNCH_TIMEOUT"
-	launchTimeoutFlagName                 = "launch-timeout"
+	projectIDEnvVarName                    = "PROJECT_ID"
+	projectIDFlagName                      = "project-id"
+	clusterLocationEnvVarName              = "CLUSTER_LOCATION"
+	clusterLocationFlagName                = "cluster-location"
+	nodeLocationEnvVarName                 = "NODE_LOCATION"
+	nodeLocationFlagName                   = "node-location"
+	gkeClusterNameEnvVarName               = "CLUSTER_NAME"
+	gkeClusterFlagName                     = "cluster-name"
+	vmMemoryOverheadPercentEnvVarName      = "VM_MEMORY_OVERHEAD_PERCENT"
+	vmMemoryOverheadPercentFlagName        = "vm-memory-overhead-percent"
+	gkeEnableInterruption                  = "INTERRUPTION"
+	GCPAuth                                = "GOOGLE_APPLICATION_CREDENTIALS"
+	nodePoolServiceAccountEnvVarName       = "DEFAULT_NODEPOOL_SERVICE_ACCOUNT"
+	nodePoolServiceAccountFlagName         = "default-nodepool-service-account"
+	defaultNodePoolTemplateNameEnvVarName  = "DEFAULT_NODEPOOL_TEMPLATE_NAME"
+	defaultNodePoolTemplateNameFlagName    = "default-nodepool-template-name"
+	sandboxNodePoolTemplateNamesEnvVarName = "SANDBOX_NODEPOOL_TEMPLATE_NAMES"
+	sandboxNodePoolTemplateNamesFlagName   = "sandbox-nodepool-template-names"
+	quotaExceededTTLEnvVarName             = "QUOTA_EXCEEDED_TTL"
+	quotaExceededTTLFlagName               = "quota-exceeded-ttl"
+	telemetryEnvVarName                    = "TELEMETRY"
+	telemetryFlagName                      = "telemetry"
+	stockoutTTLEnvVarName                  = "STOCKOUT_TTL"
+	stockoutTTLFlagName                    = "stockout-ttl"
+	ipSpaceExhaustedTTLEnvVarName          = "IP_SPACE_EXHAUSTED_TTL"
+	ipSpaceExhaustedTTLFlagName            = "ip-space-exhausted-ttl"
+	unsupportedConfigurationTTLEnvVarName  = "UNSUPPORTED_CONFIGURATION_TTL"
+	unsupportedConfigurationTTLFlagName    = "unsupported-configuration-ttl"
+	launchTimeoutEnvVarName                = "LAUNCH_TIMEOUT"
+	launchTimeoutFlagName                  = "launch-timeout"
 
 	// DefaultQuotaExceededTTL is how long an instance type stays unavailable in a
 	// region after GCE rejects it for exceeded quota.
@@ -92,7 +96,11 @@ type Options struct {
 	GCPAuth                     string
 	NodePoolServiceAccount      string
 	DefaultNodePoolTemplateName string
-	Interruption                bool
+	// SandboxNodePoolTemplateNames pins, per GKE Sandbox type, the GKE node pool whose
+	// template supplies the sandbox runtime.
+	SandboxNodePoolTemplateNames map[v1alpha1.SandboxType]string
+	sandboxNodePoolTemplateNames string
+	Interruption                 bool
 	// QuotaExceededTTL is how long an instance type stays unavailable after a
 	// QUOTA_EXCEEDED launch failure. Zero disables quota backoff.
 	QuotaExceededTTL time.Duration
@@ -122,6 +130,7 @@ func (o *Options) AddFlags(fs *coreoptions.FlagSet) {
 	fs.StringVar(&o.GCPAuth, GCPAuth, env.WithDefaultString(GCPAuth, ""), "Path to the Google Application Credentials JSON file. If not set, the controller will use the default credentials from the environment.")
 	fs.StringVar(&o.NodePoolServiceAccount, nodePoolServiceAccountFlagName, env.WithDefaultString(nodePoolServiceAccountEnvVarName, ""), "Service account to use for default node pool templates. If not set, uses <project number>-compute@developer.gserviceaccount.com")
 	fs.StringVar(&o.DefaultNodePoolTemplateName, defaultNodePoolTemplateNameFlagName, env.WithDefaultString(defaultNodePoolTemplateNameEnvVarName, ""), "Pin the bootstrap source pool by name. If set, Karpenter uses this pool exclusively and returns an error if it is not RUNNING.")
+	fs.StringVar(&o.sandboxNodePoolTemplateNames, sandboxNodePoolTemplateNamesFlagName, env.WithDefaultString(sandboxNodePoolTemplateNamesEnvVarName, ""), "Pin, per GKE Sandbox type, the node pool whose template supplies the sandbox runtime, as comma-separated type=pool pairs (e.g. gvisor=my-gvisor-pool,microvm=my-microvm-pool). An unpinned type uses the first RUNNING node pool of that sandbox type, creating karpenter-fallback-<type> when there is none.")
 	fs.BoolVar(&o.Interruption, gkeEnableInterruption, env.WithDefaultBool(gkeEnableInterruption, true), "Enable interruption handling.")
 	fs.DurationVar(&o.QuotaExceededTTL, quotaExceededTTLFlagName, env.WithDefaultDuration(quotaExceededTTLEnvVarName, DefaultQuotaExceededTTL), "How long an instance type stays unavailable in the region after a launch fails with QUOTA_EXCEEDED. Set to 0 to disable quota backoff.")
 	fs.BoolVar(&o.Telemetry, telemetryFlagName, env.WithDefaultBool(telemetryEnvVarName, false), "Send anonymized resource totals and Spot interruption events to CloudPilot AI.")
@@ -143,9 +152,24 @@ func (o *Options) Parse(fs *coreoptions.FlagSet, args ...string) error {
 	if o.NodeLocation == "" {
 		o.NodeLocation = o.ClusterLocation
 	}
+	if err := o.parseSandboxNodePoolTemplateNames(); err != nil {
+		return err
+	}
 
 	if err := o.Validate(); err != nil {
 		return fmt.Errorf("validating options, %w", err)
+	}
+	return nil
+}
+
+func (o *Options) parseSandboxNodePoolTemplateNames() error {
+	pairs := map[string]string{}
+	if err := cliflag.NewMapStringString(&pairs).Set(o.sandboxNodePoolTemplateNames); err != nil {
+		return fmt.Errorf("parsing %s, %w", sandboxNodePoolTemplateNamesFlagName, err)
+	}
+	o.SandboxNodePoolTemplateNames = map[v1alpha1.SandboxType]string{}
+	for sandboxType, pool := range pairs {
+		o.SandboxNodePoolTemplateNames[v1alpha1.SandboxType(sandboxType)] = pool
 	}
 	return nil
 }

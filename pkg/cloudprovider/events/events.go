@@ -29,6 +29,18 @@ func NodePoolFailedToResolveNodeClass(nodePool *v1.NodePool) events.Event {
 	}
 }
 
+// NodePoolMissingSandboxTaint reports that a NodePool using a GKE Sandbox node class does not
+// declare the sandbox taint, so Karpenter would launch sandbox nodes for pods that cannot run there.
+func NodePoolMissingSandboxTaint(nodePool *v1.NodePool, taint corev1.Taint) events.Event {
+	return events.Event{
+		InvolvedObject: nodePool,
+		Type:           corev1.EventTypeWarning,
+		Reason:         "MissingSandboxTaint",
+		Message:        "The GCENodeClass sets sandboxConfig; add the taint " + taint.ToString() + " to spec.template.spec.taints to provision nodes",
+		DedupeValues:   []string{string(nodePool.UID)},
+	}
+}
+
 func NodeClaimFailedToResolveNodeClass(nodeClaim *v1.NodeClaim) events.Event {
 	return events.Event{
 		InvolvedObject: nodeClaim,

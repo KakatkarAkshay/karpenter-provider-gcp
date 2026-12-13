@@ -368,6 +368,10 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *karpv1.N
 		log.FromContext(ctx).Error(gcperrors.ErrResolveNodeClass, "nodePool", nodePool)
 		return nil, fmt.Errorf("resolving node class, %w", err)
 	}
+	if sandbox := nodeClass.Spec.SandboxConfig; sandbox != nil && !hasTaint(nodePool.Spec.Template.Spec.Taints, sandbox.Taint()) {
+		c.recorder.Publish(cloudproviderevents.NodePoolMissingSandboxTaint(nodePool, sandbox.Taint()))
+		return nil, nil
+	}
 	// TODO, break this coupling
 	instanceTypes, err := c.instanceTypeProvider.List(ctx, nodeClass)
 	if err != nil {
@@ -386,6 +390,13 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *karpv1.N
 		}
 		return unavailable
 	}), nil
+}
+
+// hasTaint reports whether taints include want with the same key, value and effect.
+func hasTaint(taints []corev1.Taint, want corev1.Taint) bool {
+	return lo.ContainsBy(taints, func(taint corev1.Taint) bool {
+		return taint.Key == want.Key && taint.Value == want.Value && taint.Effect == want.Effect
+	})
 }
 
 func (c *CloudProvider) getAllInstanceTypes(ctx context.Context, nodePool *karpv1.NodePool) ([]*cloudprovider.InstanceType, error) {

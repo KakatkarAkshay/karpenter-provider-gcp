@@ -73,8 +73,10 @@ func instanceTemplate(name, clusterName, nodePoolName, creationTimestamp string)
 
 // sourceTemplateFake serves the GKE and Compute endpoints GetSourceTemplateMetadata walks.
 type sourceTemplateFake struct {
-	// nodePool is returned by container NodePools.Get. nil → 404.
+	// nodePool is returned by container NodePools.Get. nil → the pool of that name in nodePools, else 404.
 	nodePool *container.NodePool
+	// nodePools is returned by container NodePools.List.
+	nodePools []*container.NodePool
 	// managers maps an instance group manager name to the manager served for it.
 	managers map[string]*compute.InstanceGroupManager
 	// managerStatus, when non-zero, is returned instead of serving managers.
@@ -107,12 +109,11 @@ func (f *sourceTemplateFake) server(t *testing.T) *httptest.Server {
 		name := path[strings.LastIndex(path, "/")+1:]
 
 		switch {
+		case strings.HasSuffix(path, "/nodePools"):
+			_ = json.NewEncoder(w).Encode(&container.ListNodePoolsResponse{NodePools: f.nodePools})
+
 		case strings.Contains(path, "/nodePools/"):
-			if f.nodePool == nil {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(f.nodePool)
+			f.serveNodePool(w, name)
 
 		case strings.Contains(path, "/instanceGroupManagers/"):
 			if f.managerStatus != 0 {
@@ -147,6 +148,18 @@ func (f *sourceTemplateFake) server(t *testing.T) *httptest.Server {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+}
+
+func (f *sourceTemplateFake) serveNodePool(w http.ResponseWriter, name string) {
+	nodePool := f.nodePool
+	if nodePool == nil {
+		nodePool, _ = lo.Find(f.nodePools, func(p *container.NodePool) bool { return p.Name == name })
+	}
+	if nodePool == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(nodePool)
 }
 
 // serveList pages the regional instance template list one item at a time so that pagination is

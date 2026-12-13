@@ -508,3 +508,49 @@ func TestCreateRefusesLegacyAdoptedInstanceWithoutIncarnation(t *testing.T) {
 	require.True(t, karpcloudprovider.IsInsufficientCapacityError(err), "core must replace the claim instead of waiting out the launch timeout")
 	require.Contains(t, err.Error(), "InstanceIncarnationUnknown")
 }
+
+// TestGetInstanceTypesRequiresSandboxTaint keeps a NodePool of a GKE Sandbox node class from
+// launching sandbox nodes for pods that do not tolerate the sandbox taint.
+func TestGetInstanceTypesRequiresSandboxTaint(t *testing.T) {
+	t.Parallel()
+
+	it := variantInstanceType("n2-standard-16", "0")
+	nodeClass := &v1alpha1.GCENodeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox"},
+		Spec:       v1alpha1.GCENodeClassSpec{SandboxConfig: &v1alpha1.SandboxConfig{Type: v1alpha1.SandboxTypeGVisor}},
+	}
+	sandboxTaint := corev1.Taint{Key: "sandbox.gke.io/runtime", Value: "gvisor", Effect: corev1.TaintEffectNoSchedule}
+
+	for _, tc := range []struct {
+		name      string
+		taints    []corev1.Taint
+		wantTypes bool
+	}{
+		{name: "declares the sandbox taint", taints: []corev1.Taint{sandboxTaint}, wantTypes: true},
+		{name: "no taints"},
+		{name: "taint with another effect", taints: []corev1.Taint{{Key: sandboxTaint.Key, Value: sandboxTaint.Value, Effect: corev1.TaintEffectNoExecute}}},
+		{name: "taint with another value", taints: []corev1.Taint{{Key: sandboxTaint.Key, Value: "runc", Effect: corev1.TaintEffectNoSchedule}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			nodePool := &karpv1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "agents", UID: "uid"}}
+			nodePool.Spec.Template.Spec.NodeClassRef = &karpv1.NodeClassReference{Group: "karpenter.k8s.gcp", Kind: "GCENodeClass", Name: "sandbox"}
+			nodePool.Spec.Template.Spec.Taints = tc.taints
+			recorder := &capturingEvents{}
+			provider := New(reproClient{nodeClass: nodeClass}, recorder, reproTypes{variants: []*karpcloudprovider.InstanceType{it}}, nil, nil)
+
+			got, err := provider.GetInstanceTypes(context.Background(), nodePool)
+
+			require.NoError(t, err)
+			if tc.wantTypes {
+				require.Len(t, got, 1)
+				require.Empty(t, recorder.published)
+				return
+			}
+			require.Empty(t, got)
+			require.Len(t, recorder.published, 1)
+			require.Equal(t, "MissingSandboxTaint", recorder.published[0].Reason)
+			require.Contains(t, recorder.published[0].Message, "sandbox.gke.io/runtime=gvisor:NoSchedule")
+		})
+	}
+}

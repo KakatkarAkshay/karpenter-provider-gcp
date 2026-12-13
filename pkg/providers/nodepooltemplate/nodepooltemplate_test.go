@@ -146,6 +146,15 @@ func TestDiscoverSourcePool(t *testing.T) {
 			},
 			want: "alpha-pool",
 		},
+		{
+			name: "GKE Sandbox pools are never the bootstrap source",
+			pools: []*container.NodePool{
+				sandboxPool("default-pool", "RUNNING", "GVISOR"),
+				sandboxPool("karpenter-fallback-gvisor", "RUNNING", "GVISOR"),
+				pool("main-pool", "RUNNING"),
+			},
+			want: "main-pool",
+		},
 	}
 
 	for _, tc := range cases {
@@ -256,6 +265,7 @@ func TestEnsureKarpenterNodePoolTemplate_AlwaysSetFields(t *testing.T) {
 	require.Equal(t, "true", cfg.Metadata["block-project-ssh-keys"])
 	require.Nil(t, cfg.WorkloadMetadataConfig, "no WI when cluster has none")
 	require.Nil(t, captured.NodePool.NetworkConfig, "no NetworkConfig for non-private cluster")
+	require.Nil(t, cfg.SandboxConfig, "the bootstrap fallback pool is not a GKE Sandbox pool")
 }
 
 func TestEnsureKarpenterNodePoolTemplate_PrivateNodes(t *testing.T) {

@@ -29,6 +29,8 @@ import (
 	"google.golang.org/api/container/v1"
 	"google.golang.org/api/googleapi"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 )
 
 // Provider is the interface for managing the bootstrap source pool and its instance template.
@@ -43,6 +45,14 @@ type Provider interface {
 	// GetSourceTemplateMetadata returns metadata from the instance template that the selected
 	// source pool is currently running.
 	GetSourceTemplateMetadata(ctx context.Context) (*compute.Metadata, error)
+	// GetSandboxPoolName returns the GKE Sandbox node pool of the given type whose template
+	// supplies the sandbox runtime.
+	GetSandboxPoolName(ctx context.Context, sandboxType v1alpha1.SandboxType) (string, error)
+	// EnsureSandboxFallbackPool creates the karpenter-fallback-<type> pool if it does not already
+	// exist, unless a pool is pinned for the sandbox type.
+	EnsureSandboxFallbackPool(ctx context.Context, sandboxType v1alpha1.SandboxType) error
+	// GetSandboxTemplateMetadata returns metadata from the instance template that pool is running.
+	GetSandboxTemplateMetadata(ctx context.Context, sandboxType v1alpha1.SandboxType) (*compute.Metadata, error)
 }
 
 type DefaultProvider struct {
@@ -64,6 +74,11 @@ type DefaultProvider struct {
 	// preferredPoolName is the operator-pinned pool name (DEFAULT_NODEPOOL_TEMPLATE_NAME).
 	// When non-empty, only this pool is eligible and an error is returned if it is not RUNNING.
 	preferredPoolName string
+	// sandboxPreferredPoolNames are the operator-pinned sandbox pool names
+	// (SANDBOX_NODEPOOL_TEMPLATE_NAMES), by sandbox type.
+	sandboxPreferredPoolNames map[v1alpha1.SandboxType]string
+	// sandboxPoolNames are the sandbox pools last selected, by sandbox type.
+	sandboxPoolNames map[v1alpha1.SandboxType]string
 }
 
 type ClusterInfo struct {
@@ -85,13 +100,14 @@ const (
 
 func NewDefaultProvider(_ context.Context, computeService *compute.Service, containerService *container.Service,
 	clusterName, region, projectID, serviceAccount, clusterLocation, nodeLocation string,
-	preferredPoolName string) *DefaultProvider {
+	preferredPoolName string, sandboxPreferredPoolNames map[v1alpha1.SandboxType]string) *DefaultProvider {
 
 	return &DefaultProvider{
-		computeService:        computeService,
-		containerService:      containerService,
-		defaultServiceAccount: serviceAccount,
-		preferredPoolName:     preferredPoolName,
+		computeService:            computeService,
+		containerService:          containerService,
+		defaultServiceAccount:     serviceAccount,
+		preferredPoolName:         preferredPoolName,
+		sandboxPreferredPoolNames: sandboxPreferredPoolNames,
 		ClusterInfo: ClusterInfo{
 			ProjectID:       projectID,
 			ClusterLocation: clusterLocation,
@@ -105,6 +121,7 @@ func NewDefaultProvider(_ context.Context, computeService *compute.Service, cont
 // Sync discovers the eligible bootstrap source pool and caches its name.
 // Returns an error if no eligible pool is found; the caller decides when to create a fallback.
 func (p *DefaultProvider) Sync(ctx context.Context) error {
+	p.refreshSandboxPools(ctx)
 	selected, err := p.discoverSourcePool(ctx)
 	if err != nil {
 		p.mu.Lock()
@@ -217,20 +234,20 @@ func (p *DefaultProvider) selectFromClusterPools(ctx context.Context) (string, e
 // firstEligibleNamedPool returns name if a pool with that name is eligible, else "".
 func firstEligibleNamedPool(pools []*container.NodePool, name string) string {
 	for _, pool := range pools {
-		if pool.Name == name && isPoolEligible(pool.Status) {
+		if pool.Name == name && isPoolEligible(pool.Status) && poolSandboxType(pool) == "" {
 			return name
 		}
 	}
 	return ""
 }
 
-// eligiblePoolsSorted returns sorted names of all eligible pools, excluding excludeName.
-// karpenter-fallback is always sorted last so user-owned pools are preferred over the
-// last-resort fallback when both are present.
+// eligiblePoolsSorted returns sorted names of all eligible pools, excluding excludeName and
+// GKE Sandbox pools, which supply only the sandbox runtime. karpenter-fallback is always
+// sorted last so user-owned pools are preferred over the last-resort fallback when both are present.
 func eligiblePoolsSorted(pools []*container.NodePool, excludeName string) []string {
 	var candidates []string
 	for _, pool := range pools {
-		if isPoolEligible(pool.Status) && pool.Name != excludeName {
+		if isPoolEligible(pool.Status) && pool.Name != excludeName && poolSandboxType(pool) == "" {
 			candidates = append(candidates, pool.Name)
 		}
 	}
@@ -290,8 +307,12 @@ func hasMetadataValue(meta *compute.Metadata, key, value string) bool {
 // KMS key). Fallback creation will fail on such clusters; the operator must pre-create a RUNNING
 // pool and set DEFAULT_NODEPOOL_TEMPLATE_NAME.
 func (p *DefaultProvider) ensureKarpenterNodePoolTemplate(ctx context.Context, serviceAccount string) error {
+	return p.ensureFallbackPool(ctx, KarpenterFallbackNodePoolTemplate, serviceAccount, nil)
+}
+
+// ensureFallbackPool creates the named zero-node fallback pool; configure, when set, adjusts its node config.
+func (p *DefaultProvider) ensureFallbackPool(ctx context.Context, nodePoolName, serviceAccount string, configure func(*container.NodeConfig)) error {
 	logger := log.FromContext(ctx)
-	nodePoolName := KarpenterFallbackNodePoolTemplate
 
 	if p.ClusterInfo.Name == "" {
 		return fmt.Errorf("clusterName is required but was empty")
@@ -325,6 +346,9 @@ func (p *DefaultProvider) ensureKarpenterNodePoolTemplate(ctx context.Context, s
 	}
 
 	nodePool := buildFallbackNodePool(cluster, nodePoolName, serviceAccount)
+	if configure != nil {
+		configure(nodePool.Config)
+	}
 
 	clusterSelfLink := fmt.Sprintf("projects/%s/locations/%s/clusters/%s",
 		p.ClusterInfo.ProjectID, p.ClusterInfo.NodeLocation, p.ClusterInfo.Name)

@@ -50,6 +50,28 @@ When no RUNNING pool exists, Karpenter creates a zero-node pool named `karpenter
 
 The `gcp.restrictNonCmekServices` constraint cannot be auto-satisfied because it requires a customer-managed KMS key. On clusters with this policy, pre-create a RUNNING pool that meets your org's requirements and set `DEFAULT_NODEPOOL_TEMPLATE_NAME`.
 
+## GKE Sandbox pools
+
+A `GCENodeClass` with `spec.sandboxConfig` also needs a GKE node pool of the same sandbox type, whose instance template supplies the sandbox runtime (see [GKE Sandbox nodes](sandbox-nodes.md)). Karpenter selects it the same way as the bootstrap pool, separately for each sandbox type:
+
+1. **Pinned pool** (if `SANDBOX_NODEPOOL_TEMPLATE_NAMES` names a pool for the type): use that pool exclusively. Return an error if it does not exist, is not RUNNING, or does not have that sandbox type.
+2. **Alphabetical**: sort the RUNNING or RUNNING_WITH_ERROR pools with that sandbox type by name, Karpenter's fallback pool last, and use the first one.
+3. **No pool of the type**: once a `NodePool` uses a `GCENodeClass` with the sandbox type and the cluster has no pool of that type in any state, Karpenter creates a zero-node pool named `karpenter-fallback-<type>` (`karpenter-fallback-gvisor` or `karpenter-fallback-microvm`) with the same hardening as `karpenter-fallback`, and checks every 15 seconds until it is RUNNING. `karpenter-fallback-microvm` uses the `n2-standard-2` machine type with nested virtualization, because GKE requires nested virtualization for microVM pools and E2 machine types do not support it. No fallback pool is created for a pinned type.
+
+Karpenter reselects the sandbox pool with the bootstrap pool every 12 minutes. It keeps the selected pool while the GKE API fails transiently or the pool is not RUNNING, for example while GKE upgrades it, and drops it when the pool is gone, so the next selection can find another pool or create the fallback pool. `NodePoolTemplateReady` can therefore stay `True` for up to about 17 minutes after a sandbox pool is deleted (the 12-minute reselection plus the 5-minute status refresh). It resolves the pool's current instance template the same way as the bootstrap pool's, on every launch of a sandbox node. GKE Sandbox pools are never selected as the bootstrap pool by automatic discovery.
+
+Pin a sandbox pool per type with the Helm value, which renders `SANDBOX_NODEPOOL_TEMPLATE_NAMES` as comma-separated `type=pool` pairs:
+
+```yaml
+controller:
+  settings:
+    sandboxNodePoolTemplateNames:
+      gvisor: my-gvisor-pool
+      microvm: my-microvm-pool
+```
+
+Like `karpenter-fallback`, the `karpenter-fallback-<type>` pools are not deleted when no `NodePool` uses them any more.
+
 ## Core bootstrap release and architecture
 
 The selected pool supplies credentials, cluster context, inherited kubelet configuration and runtime policy. It does **not** choose the core Kubernetes release. Each resolved image carries `status.images[].kubernetesVersion`; new nodes use that release's server archive/hash, manifests archive/hash, kubelet version override and verified configure script/entrypoint. The binary archive always matches the target machine architecture, including when source and target architectures are the same.

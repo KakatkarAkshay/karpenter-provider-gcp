@@ -101,6 +101,8 @@ type TestCase struct {
 	ExtraRequirements []map[string]any
 	// StaticReplicas sets spec.replicas and omits weight.
 	StaticReplicas *int64
+	// Taints are added to the NodePool template next to the e2e isolation taint.
+	Taints []corev1.Taint
 }
 
 // UniqueSuffix returns a 6-character random hex string safe for use in k8s names.
@@ -278,6 +280,33 @@ func (e *Environment) CreateNodeClassWithHugepages(ctx context.Context, name, im
 			"linuxNodeConfig": map[string]any{"hugepages": hugepages},
 		},
 	}}
+	_, err := e.DynamicClient.Resource(gceNodeClassGVR).Create(ctx, obj, metav1.CreateOptions{})
+	Expect(err).NotTo(HaveOccurred(), "creating GCENodeClass %s", name)
+	e.trackNodeClass(name)
+}
+
+// CreateNodeClassWithSandbox creates a COS GCENodeClass whose nodes are GKE Sandbox
+// nodes of the given sandbox type, with the nested virtualization microVMs need.
+func (e *Environment) CreateNodeClassWithSandbox(ctx context.Context, name string, sandboxType gcpv1alpha1.SandboxType) {
+	deleteIfExists(ctx, e.DynamicClient, gceNodeClassGVR, name)
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "karpenter.k8s.gcp/v1alpha1",
+		"kind":       "GCENodeClass",
+		"metadata":   map[string]any{"name": name, "labels": map[string]any{e2eOwnerLabel: "true"}},
+		"spec": map[string]any{
+			"imageSelectorTerms": []any{
+				map[string]any{"alias": "ContainerOptimizedOS@latest"},
+			},
+			"disks": []any{
+				map[string]any{"sizeGiB": int64(DefaultE2EDiskGiB), "boot": true},
+			},
+			"subnetRangeName": e.PodsRangeName,
+			"sandboxConfig":   map[string]any{"type": string(sandboxType)},
+		},
+	}}
+	if sandboxType == gcpv1alpha1.SandboxTypeMicroVM {
+		Expect(unstructured.SetNestedField(obj.Object, true, "spec", "advancedMachineFeatures", "enableNestedVirtualization")).To(Succeed())
+	}
 	_, err := e.DynamicClient.Resource(gceNodeClassGVR).Create(ctx, obj, metav1.CreateOptions{})
 	Expect(err).NotTo(HaveOccurred(), "creating GCENodeClass %s", name)
 	e.trackNodeClass(name)
@@ -737,6 +766,13 @@ func (e *Environment) createNodePool(ctx context.Context, name, nodeClassName st
 			},
 		},
 	}
+	for _, taint := range tc.Taints {
+		templateSpec["taints"] = append(templateSpec["taints"].([]any), map[string]any{
+			"key":    taint.Key,
+			"value":  taint.Value,
+			"effect": string(taint.Effect),
+		})
+	}
 	if expireAfter != "" {
 		templateSpec["expireAfter"] = expireAfter
 	}
@@ -821,6 +857,8 @@ type DeploymentOptions struct {
 	Annotations map[string]string
 	// EphemeralStorageRequest sets the inflate container's request.
 	EphemeralStorageRequest string
+	// RuntimeClassName sets the Pod's RuntimeClass.
+	RuntimeClassName string
 }
 
 // CreateDeployment creates a single-replica Deployment of the pause container
@@ -888,6 +926,9 @@ func (e *Environment) createDeployment(ctx context.Context, name, appLabel, node
 			Image:     PauseImage,
 			Resources: resources,
 		}},
+	}
+	if opts.RuntimeClassName != "" {
+		podSpec.RuntimeClassName = &opts.RuntimeClassName
 	}
 	if opts.EphemeralStorageRequest != "" {
 		podSpec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage] = resource.MustParse(opts.EphemeralStorageRequest)
@@ -1203,6 +1244,10 @@ func toAny(ss []string) []any {
 // caller's Ready condition is expected within the same window (see NodePoolReadyTimeout et al.,
 // all 3 minutes); a caller that genuinely needs a different bound can call Eventually directly.
 func (e *Environment) waitForReadyCondition(ctx context.Context, gvr schema.GroupVersionResource, name string) {
+	e.waitForReadyConditionWithin(ctx, gvr, name, NodeClassReadyTimeout)
+}
+
+func (e *Environment) waitForReadyConditionWithin(ctx context.Context, gvr schema.GroupVersionResource, name string, timeout time.Duration) {
 	Eventually(func(g Gomega) {
 		obj, err := e.DynamicClient.Resource(gvr).Get(ctx, name, metav1.GetOptions{})
 		g.Expect(err).NotTo(HaveOccurred(), "getting %s %s", gvr.Resource, name)
@@ -1218,7 +1263,7 @@ func (e *Environment) waitForReadyCondition(ctx context.Context, gvr schema.Grou
 			return
 		}
 		Fail(fmt.Sprintf("%s %s has no Ready condition", gvr.Resource, name))
-	}).WithTimeout(NodeClassReadyTimeout).WithPolling(DefaultPollInterval).Should(Succeed())
+	}).WithTimeout(timeout).WithPolling(DefaultPollInterval).Should(Succeed())
 }
 
 // WaitForNodePoolReady polls until the named NodePool reports Ready=True.
@@ -1468,6 +1513,13 @@ func podNames(pods []corev1.Pod) []string {
 
 // WaitForNodeClassReady polls until the named GCENodeClass reports Ready=True.
 // Shorter than ProvisioningTimeout so image-resolution failures surface fast.
+// WaitForSandboxNodeClassReady waits for a sandbox GCENodeClass, allowing for the
+// karpenter-fallback-<type> GKE node pool to be created once a NodePool uses it.
+func (e *Environment) WaitForSandboxNodeClassReady(ctx context.Context, name string) {
+	GinkgoWriter.Printf("[setup] waiting for sandbox GCENodeClass %s to become Ready\n", name)
+	e.waitForReadyConditionWithin(ctx, gceNodeClassGVR, name, GKENodePoolReadyTimeout)
+}
+
 func (e *Environment) WaitForNodeClassReady(ctx context.Context, name string) {
 	GinkgoWriter.Printf("[setup] waiting for GCENodeClass %s to become Ready\n", name)
 	e.waitForReadyCondition(ctx, gceNodeClassGVR, name)
@@ -1811,6 +1863,17 @@ func (e *Environment) GetChannelVersion(ctx context.Context, channelName string)
 	version, err := e.resolveChannelVersion(ctx, channelName)
 	Expect(err).NotTo(HaveOccurred(), "resolving version for channel %s", channelName)
 	return version
+}
+
+// SkipIfClusterMinorBelow skips the spec when the cluster's Kubernetes minor is below minMinor.
+func (e *Environment) SkipIfClusterMinorBelow(minMinor int, reason string) {
+	serverVer, err := e.KubeClient.Discovery().ServerVersion()
+	Expect(err).NotTo(HaveOccurred(), "getting server version")
+	minor, err := strconv.Atoi(strings.TrimSuffix(serverVer.Minor, "+"))
+	Expect(err).NotTo(HaveOccurred(), "parsing minor of server version %s", serverVer.GitVersion)
+	if minor < minMinor {
+		Skip(fmt.Sprintf("cluster runs Kubernetes %s: %s", serverVer.GitVersion, reason))
+	}
 }
 
 // SkipIfChannelLacksClusterMinor skips the running spec when channelName offers no

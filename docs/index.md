@@ -42,6 +42,7 @@ Key capabilities:
 ## Features
 
 - [GPU nodes](gpu-nodes.md) — GPU instance types, driver version control, and device plugin scheduling
+- [GKE Sandbox nodes](sandbox-nodes.md) — gVisor and microVM nodes for Pods that use the `gvisor` or `microvm` RuntimeClass
 - [Image selection](image-selection.md) — select node images by GKE release channel, version pin, or raw image ID
 - [Node creation](node-creation.md) — how Karpenter creates the Kubernetes `Node` on GKE clusters with control plane node creation
 - [Node repair](node-repair.md) — automatic replacement of nodes that fail GKE health conditions

@@ -23,6 +23,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
+
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 )
 
 // Env vars are read when flags are registered, so these tests use t.Setenv and
@@ -155,4 +157,42 @@ func TestCapacityBackoffDurations(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSandboxNodePoolTemplateNamesOption(t *testing.T) {
+	requiredArgs := []string{"--project-id=p", "--cluster-name=c", "--cluster-location=us-central1"}
+	parse := func(args ...string) (*Options, error) {
+		o := &Options{}
+		fs := &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("test", flag.ContinueOnError)}
+		o.AddFlags(fs)
+		return o, o.Parse(fs, append(append([]string{}, requiredArgs...), args...)...)
+	}
+
+	t.Setenv(sandboxNodePoolTemplateNamesEnvVarName, "")
+	o, err := parse()
+	require.NoError(t, err)
+	require.Empty(t, o.SandboxNodePoolTemplateNames, "sandbox pools are discovered by default")
+
+	o, err = parse("--sandbox-nodepool-template-names=gvisor=my-sandbox-pool")
+	require.NoError(t, err)
+	require.Equal(t, map[v1alpha1.SandboxType]string{v1alpha1.SandboxTypeGVisor: "my-sandbox-pool"}, o.SandboxNodePoolTemplateNames)
+
+	t.Setenv(sandboxNodePoolTemplateNamesEnvVarName, "gvisor=from-env")
+	o, err = parse()
+	require.NoError(t, err)
+	require.Equal(t, "from-env", o.SandboxNodePoolTemplateNames[v1alpha1.SandboxTypeGVisor])
+	o, err = parse("--sandbox-nodepool-template-names=gvisor=from-flag")
+	require.NoError(t, err)
+	require.Equal(t, "from-flag", o.SandboxNodePoolTemplateNames[v1alpha1.SandboxTypeGVisor], "the flag takes precedence over the env var")
+
+	o, err = parse("--sandbox-nodepool-template-names=gvisor=g-pool,microvm=m-pool")
+	require.NoError(t, err)
+	require.Equal(t, map[v1alpha1.SandboxType]string{v1alpha1.SandboxTypeGVisor: "g-pool", v1alpha1.SandboxTypeMicroVM: "m-pool"}, o.SandboxNodePoolTemplateNames)
+
+	_, err = parse("--sandbox-nodepool-template-names=kata=pool")
+	require.ErrorContains(t, err, `unknown sandbox type "kata"`)
+	_, err = parse("--sandbox-nodepool-template-names=gvisor=Bad_Pool")
+	require.ErrorContains(t, err, `invalid node pool name "Bad_Pool"`)
+	_, err = parse("--sandbox-nodepool-template-names=gvisor")
+	require.ErrorContains(t, err, "parsing sandbox-nodepool-template-names")
 }

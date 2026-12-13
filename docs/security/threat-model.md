@@ -71,10 +71,10 @@ A user with those permissions launches VMs with a chosen service account, networ
 
 ### T5: Tampered node bootstrap artifacts
 
-The configure scripts and Kubernetes archives that nodes run are replaced, giving code execution on new nodes.
+The configure scripts, Kubernetes archives or GKE Sandbox runtime installers that nodes run are replaced, giving code execution on new nodes.
 
-- **Mitigations.** They come from Google-hosted storage over HTTPS, and the controller verifies the scripts against hashes and passes the archive hashes to the node.
-- **Status: accepted trust assumption.** The hashes come from the same origin as the artifacts, so this detects corruption and partial tampering, not a compromise of that storage. There is no independent signature check.
+- **Mitigations.** They come from Google-hosted storage over HTTPS, and the controller verifies the scripts against hashes and passes the archive hashes to the node. The sandbox runtime installers, some of which run as privileged containers on the node, are taken from the instance template of a GKE node pool with the same sandbox type, never from the bootstrap source pool. GKE writes their Google-hosted URLs and digests into that template, and the controller passes both to the node unchanged.
+- **Status: accepted trust assumption.** The hashes come from the same origin as the artifacts, so this detects corruption and partial tampering, not a compromise of that storage. There is no independent signature check. The controller does not verify the sandbox installers itself: it trusts the template it reads through the GKE and Compute Engine APIs, so a principal who can create or change node pools in the cluster can influence what sandbox nodes install. Pin the pool with [`SANDBOX_NODEPOOL_TEMPLATE_NAMES`](../bootstrap-pool.md#gke-sandbox-pools) to control which one is used.
 
 ### T6: Bootstrap credentials exposed to workloads
 

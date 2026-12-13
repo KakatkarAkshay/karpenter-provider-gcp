@@ -56,7 +56,7 @@ func NewController(kubeClient client.Client, imageProvider imagefamily.Provider,
 		kubeClient:       kubeClient,
 		image:            &Image{imageProvider: imageProvider},
 		subnetRange:      &SubnetRange{gkeProvider: gkeProvider, subnetProvider: subnetProvider},
-		nodePoolTemplate: &NodePoolTemplate{provider: nodePoolTemplateProvider},
+		nodePoolTemplate: &NodePoolTemplate{kubeClient: kubeClient, provider: nodePoolTemplateProvider},
 	}
 }
 
