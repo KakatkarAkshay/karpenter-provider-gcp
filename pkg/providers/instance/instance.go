@@ -119,6 +119,10 @@ type DefaultProvider struct {
 	defaultServiceAccount string
 	computeDefaultSA      string
 	computeService        *compute.Service
+
+	// bulkFlexibleInsert routes launches through regional bulkInsert instead of
+	// the per-instance-type Instances.Insert loop. See bulk_insert.go.
+	bulkFlexibleInsert bool
 }
 
 func NewProvider(clusterName, clusterLocation, region, projectID, defaultServiceAccount, computeDefaultSA string,
@@ -129,6 +133,7 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 	nodePoolTemplateProvider nodepooltemplate.Provider,
 	bootstrapProvider bootstrap.Provider,
 	unavailableOfferings *unavailableofferings.UnavailableOfferings,
+	bulkFlexibleInsert ...bool,
 ) Provider {
 	return &DefaultProvider{
 		gkeProvider:              gkeProvider,
@@ -145,6 +150,7 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 		defaultServiceAccount:    defaultServiceAccount,
 		computeDefaultSA:         computeDefaultSA,
 		computeService:           computeService,
+		bulkFlexibleInsert:       len(bulkFlexibleInsert) > 0 && bulkFlexibleInsert[0],
 	}
 }
 
@@ -608,6 +614,10 @@ func (p *DefaultProvider) fallBackToOnDemand(ctx context.Context, nodeClass *v1a
 // createWithCapacityType tries each instance type in order with the given capacity type. It returns
 // the retryable errors when no instance type could be launched.
 func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType, capacityType string, attemptedZones *[]string, freeIPs map[string]int64) (*Instance, []error, error) {
+	if handled, instance, errs, err := p.createWithBulkFlexibleInsert(ctx, nodeClass, nodeClaim, instanceTypes, capacityType, freeIPs); handled {
+		return instance, errs, err
+	}
+
 	var errs []error
 	// try all instance types, if one is available, use it
 	for _, instanceType := range instanceTypes {
@@ -654,6 +664,24 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 		return created, nil, nil
 	}
 	return nil, errs, nil
+}
+
+// createWithBulkFlexibleInsert offers the ranked candidate set to GCE and lets it pick by
+// capacity. It reports false when the per-instance-type loop has to handle the launch.
+func (p *DefaultProvider) createWithBulkFlexibleInsert(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType, capacityType string, freeIPs map[string]int64) (bool, *Instance, []error, error) {
+	if !p.bulkFlexibleInsert {
+		return false, nil, nil, nil
+	}
+	instance, handled, err := p.tryCreateViaBulkFlexibleInsert(ctx, nodeClass, nodeClaim, instanceTypes, capacityType, freeIPs)
+	if !handled {
+		log.FromContext(ctx).V(1).Info("bulk flexible insert not applicable, falling back to per-instance-type insert",
+			"nodeClaim", nodeClaim.Name)
+		return false, nil, nil, nil
+	}
+	if err != nil && cloudprovider.IsInsufficientCapacityError(err) && !isTerminalCreateError(err) {
+		return true, nil, []error{err}, nil
+	}
+	return true, instance, nil, err
 }
 
 type retryableError struct {

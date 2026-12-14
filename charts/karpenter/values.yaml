@@ -101,6 +101,10 @@ controller:
   healthProbe:
     port: 8081
   featureGates:
+    # -- bulkFlexibleInsert is a GCP provider gate, disabled by default.
+    # When enabled, launches use regional bulkInsert with a price-ranked set of machine types and zones,
+    # falling back to the per-instance-type insert loop when bulk insert cannot serve the request.
+    bulkFlexibleInsert: false
     # Enable this will enable spot replacement consolidation for both single and multi-node consolidation.
     spotToSpotConsolidation: true
     # -- nodeOverlay is ALPHA and is disabled by default.

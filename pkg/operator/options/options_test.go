@@ -156,3 +156,32 @@ func TestCapacityBackoffDurations(t *testing.T) {
 		}
 	}
 }
+
+func TestBulkFlexibleInsertOption(t *testing.T) {
+	requiredArgs := []string{"--project-id=p", "--cluster-name=c", "--cluster-location=us-central1"}
+	newFlagSet := func(o *Options) (*coreoptions.Options, *coreoptions.FlagSet) {
+		fs := &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("test", flag.ContinueOnError)}
+		core := &coreoptions.Options{}
+		core.AddFlags(fs)
+		o.AddFlags(fs)
+		return core, fs
+	}
+
+	t.Run("defaults to disabled", func(t *testing.T) {
+		o := &Options{}
+		core, fs := newFlagSet(o)
+		require.NoError(t, o.Parse(fs, requiredArgs...))
+		require.NoError(t, core.Parse(fs, requiredArgs...))
+		require.False(t, o.FeatureGates.BulkFlexibleInsert)
+	})
+
+	t.Run("reads the shared feature gates", func(t *testing.T) {
+		o := &Options{}
+		core, fs := newFlagSet(o)
+		args := append(append([]string{}, requiredArgs...), "--feature-gates=NodeRepair=true,BulkFlexibleInsert=true")
+		require.NoError(t, o.Parse(fs, args...))
+		require.NoError(t, core.Parse(fs, args...))
+		require.True(t, o.FeatureGates.BulkFlexibleInsert)
+		require.True(t, core.FeatureGates.NodeRepair)
+	})
+}

@@ -160,6 +160,7 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 		nodeTemplateProvider,
 		bootstrap.NewDefaultProvider(nil),
 		unavailableOfferingsCache,
+		options.FromContext(ctx).FeatureGates.BulkFlexibleInsert,
 	)
 
 	return ctx, &Operator{

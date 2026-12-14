@@ -22,6 +22,7 @@ import (
 	"os"
 	"time"
 
+	cliflag "k8s.io/component-base/cli/flag"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/env"
 
@@ -76,12 +77,19 @@ const (
 )
 
 func init() {
-	coreoptions.Injectables = append(coreoptions.Injectables, &Options{})
+	coreoptions.Injectables = append([]coreoptions.Injectable{&Options{}}, coreoptions.Injectables...)
 }
 
 type optionsKey struct{}
 
+// FeatureGates holds GCP provider feature gates read from the shared --feature-gates flag.
+type FeatureGates struct {
+	// BulkFlexibleInsert routes launches through regional bulkInsert with instance flexibility.
+	BulkFlexibleInsert bool
+}
+
 type Options struct {
+	FeatureGates            FeatureGates
 	ProjectID               string
 	ClusterLocation         string
 	NodeLocation            string
@@ -142,6 +150,13 @@ func (o *Options) Parse(fs *coreoptions.FlagSet, args ...string) error {
 	// Backward compatibility: if NodeLocation not set, default to ClusterLocation
 	if o.NodeLocation == "" {
 		o.NodeLocation = o.ClusterLocation
+	}
+	if featureGatesFlag := fs.Lookup("feature-gates"); featureGatesFlag != nil {
+		gates := map[string]bool{}
+		if err := cliflag.NewMapStringBool(&gates).Set(featureGatesFlag.Value.String()); err != nil {
+			return fmt.Errorf("parsing GCP feature gates, %w", err)
+		}
+		o.FeatureGates.BulkFlexibleInsert = gates["BulkFlexibleInsert"]
 	}
 
 	if err := o.Validate(); err != nil {
