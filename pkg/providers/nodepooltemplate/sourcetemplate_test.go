@@ -23,7 +23,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
@@ -88,6 +90,8 @@ type sourceTemplateFake struct {
 	// That asymmetry is what lets a test tell "the chain gave up" apart from "the chain settled
 	// for whichever candidate happened to be readable".
 	templateGetStatus map[string]int
+	// nodePoolGets counts the node pool lookups that start each resolution.
+	nodePoolGets atomic.Int32
 }
 
 func (f *sourceTemplateFake) templateByName(name string) *compute.InstanceTemplate {
@@ -108,6 +112,7 @@ func (f *sourceTemplateFake) server(t *testing.T) *httptest.Server {
 
 		switch {
 		case strings.Contains(path, "/nodePools/"):
+			f.nodePoolGets.Add(1)
 			if f.nodePool == nil {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -555,4 +560,39 @@ func TestNewerTemplate(t *testing.T) {
 	require.Nil(t, newerTemplate(nil, nil))
 	require.Equal(t, older, newerTemplate(older, undated))
 	require.Equal(t, older, newerTemplate(undated, older))
+}
+
+func TestGetSourceTemplateMetadata_ReusesTheResolvedTemplate(t *testing.T) {
+	t.Parallel()
+
+	current := instanceTemplate("gke-current", testCluster, testPool, "2026-08-20T10:00:00.000-07:00")
+	fake := &sourceTemplateFake{
+		nodePool:  &container.NodePool{Name: testPool, InstanceGroupUrls: []string{migURL(testZone, "grp-a")}},
+		managers:  map[string]*compute.InstanceGroupManager{"grp-a": migOnTemplate(regionalTemplateURL("gke-current"))},
+		templates: []*compute.InstanceTemplate{current},
+		listOnly:  []*compute.InstanceTemplate{},
+	}
+	p := fake.provider(t)
+
+	first, err := p.GetSourceTemplateMetadata(context.Background())
+	require.NoError(t, err)
+	first.Items[0].Value = lo.ToPtr("changed by a caller")
+	second, err := p.GetSourceTemplateMetadata(context.Background())
+	require.NoError(t, err)
+
+	require.Equal(t, int32(1), fake.nodePoolGets.Load())
+	require.True(t, namesCluster(second, testCluster), "a caller's change must not reach the cache")
+
+	p.mu.Lock()
+	p.sourceTemplate.resolvedAt = time.Now().Add(-sourceTemplateTTL)
+	p.mu.Unlock()
+	_, err = p.GetSourceTemplateMetadata(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int32(2), fake.nodePoolGets.Load(), "an expired entry is resolved again")
+
+	p.mu.Lock()
+	p.sourcePoolName = "other-pool"
+	p.mu.Unlock()
+	_, _ = p.GetSourceTemplateMetadata(context.Background())
+	require.Equal(t, int32(3), fake.nodePoolGets.Load(), "a new source pool is resolved again")
 }
