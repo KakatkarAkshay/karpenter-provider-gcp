@@ -108,6 +108,41 @@ func TestLabelsForZ4M(t *testing.T) {
 	}
 }
 
+func TestLabelsForN2(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		shape   string
+		extreme bool
+	}{
+		{shape: "n2-highcpu-2"},
+		{shape: "n2-standard-64"},
+		{shape: "n2-standard-80", extreme: true},
+		{shape: "n2-highmem-128", extreme: true},
+		{shape: "n2-highcpu-96", extreme: true},
+		{shape: "n2-custom-96-98304"},
+	} {
+		t.Run(tc.shape, func(t *testing.T) {
+			t.Parallel()
+			want := map[string]string{
+				"disk-type.gke.io/hyperdisk-throughput": "true",
+				"disk-type.gke.io/pd-balanced":          "true",
+				"disk-type.gke.io/pd-extreme":           "true",
+				"disk-type.gke.io/pd-ssd":               "true",
+				"disk-type.gke.io/pd-standard":          "true",
+			}
+			if tc.extreme {
+				want["disk-type.gke.io/hyperdisk-extreme"] = "true"
+			}
+			labels, ok := LabelsForInstanceType(tc.shape)
+			require.True(t, ok)
+			require.Equal(t, want, labels)
+			require.False(t, SupportsDiskType(tc.shape, "hyperdisk-balanced"))
+			require.Equal(t, tc.extreme, SupportsDiskType(tc.shape, "hyperdisk-extreme"))
+		})
+	}
+}
+
 func TestAllLabels(t *testing.T) {
 	t.Parallel()
 

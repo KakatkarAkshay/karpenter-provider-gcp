@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -98,6 +99,11 @@ func mustLoadCompatibility() map[string][]string {
 		}
 	}
 
+	// TODO: Remove this correction when the vendored PDCSI ConfigMap no longer lists Hyperdisk
+	// Balanced for N2, which needs account-team enablement.
+	// https://cloud.google.com/compute/docs/general-purpose-machines#n2_disks
+	delete(raw["n2"], "hyperdisk-balanced")
+
 	out := make(map[string][]string, len(raw))
 	for family, diskTypes := range raw {
 		labels := make([]string, 0, len(diskTypes))
@@ -131,7 +137,26 @@ func LabelsForInstanceType(instanceType string) (map[string]string, bool) {
 	case "z4m-highmem-16", "z4m-highmem-32":
 		delete(labels, labelPrefix+"hyperdisk-extreme")
 	}
+	// Family-level PDCSI data cannot express that N2 supports Hyperdisk Extreme only on
+	// predefined machine types with at least 80 vCPUs.
+	// https://cloud.google.com/compute/docs/general-purpose-machines#n2_disks
+	if Family(instanceType) == "n2" && !n2SupportsHyperdiskExtreme(instanceType) {
+		delete(labels, labelPrefix+"hyperdisk-extreme")
+	}
 	return labels, ok
+}
+
+const n2HyperdiskExtremeMinVCPUs = 80
+
+// n2SupportsHyperdiskExtreme reports whether a predefined N2 machine type has enough vCPUs
+// for Hyperdisk Extreme. Custom N2 machine types do not support it.
+func n2SupportsHyperdiskExtreme(instanceType string) bool {
+	parts := strings.Split(instanceType, "-")
+	if len(parts) != 3 || parts[1] == "custom" {
+		return false
+	}
+	vCPUs, err := strconv.Atoi(parts[2])
+	return err == nil && vCPUs >= n2HyperdiskExtremeMinVCPUs
 }
 
 // SupportsDiskType reports whether instanceType can use the disk type,
