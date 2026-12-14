@@ -35,9 +35,18 @@ type RegionPrices map[string]RegionEntry
 
 type RegionAvailability map[string]map[string]bool
 
+// ScratchDiskSizes maps machine type name to total bundled local SSD capacity in GiB.
+// Entries are global (same across all regions) and only present for types with local SSD.
+type ScratchDiskSizes map[string]int64
+
+// SSDSpotRates maps region → family_lower → spot $/GiB-hour.
+// The special key "all" is the generic rate for families not listed individually.
+type SSDSpotRates map[string]map[string]float64
+
 type priceFile struct {
-	SavedAt *time.Time   `json:"saved_at,omitempty"`
-	Prices  RegionPrices `json:"prices"`
+	SavedAt  *time.Time   `json:"saved_at,omitempty"`
+	Prices   RegionPrices `json:"prices"`
+	SSDRates SSDSpotRates `json:"ssd_rates,omitempty"`
 }
 
 func readPriceFile(path string) (*priceFile, error) {
@@ -53,35 +62,33 @@ func readPriceFile(path string) (*priceFile, error) {
 	return &priceData, nil
 }
 
-// writePriceFile serialises prices to path. Pass a non-nil savedAt to embed a
-// timestamp (used for TTL cache files); pass nil to omit it (used for the
-// committed output file so that git diff only fires on actual price changes).
-func writePriceFile(path string, prices RegionPrices, savedAt *time.Time) error {
-	data, err := json.Marshal(&priceFile{SavedAt: savedAt, Prices: prices})
+func writePriceFile(path string, file *priceFile) error {
+	data, err := json.Marshal(file)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(path, data, 0644)
 }
 
-func loadOrFetch(path string, noCache bool, ttl time.Duration, fetch func() (RegionPrices, error)) (RegionPrices, error) {
+func loadOrFetch(path string, noCache bool, ttl time.Duration, fetch func() (*priceFile, error)) (*priceFile, error) {
 	name := filepath.Base(path)
 	if !noCache {
-		if pf, err := readPriceFile(path); err == nil && pf.SavedAt != nil {
-			if age := time.Since(*pf.SavedAt); age < ttl {
+		if cached, err := readPriceFile(path); err == nil && cached.SavedAt != nil {
+			if age := time.Since(*cached.SavedAt); age < ttl {
 				fmt.Printf("  %-14s using cache (%.1fh old)\n", name+":", age.Hours())
-				return pf.Prices, nil
+				return cached, nil
 			}
 		}
 	}
-	prices, err := fetch()
+	fetched, err := fetch()
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
-	if err := writePriceFile(path, prices, &now); err != nil {
+	fetched.SavedAt = &now
+	if err := writePriceFile(path, fetched); err != nil {
 		return nil, fmt.Errorf("saving %s: %w", name, err)
 	}
-	fmt.Printf("  %-14s %d regions\n", name+":", len(prices))
-	return prices, nil
+	fmt.Printf("  %-14s %d regions\n", name+":", len(fetched.Prices))
+	return fetched, nil
 }

@@ -18,7 +18,10 @@ package pricing_test
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"net/http"
+	"os"
 	"slices"
 	"testing"
 
@@ -87,17 +90,16 @@ func TestDefaultProvider_InitialPrices(t *testing.T) {
 		}
 	}
 
-	// Test getting spot prices for various instance types
-	// Initial state does not contain spot prices, so provider should return fallback (40% of on-demand).
+	// Initial spot prices are the embedded ones, not the on-demand fallback.
+	embedded := embeddedPrices(t)
 	for _, instanceType := range testInstanceTypes {
 		onDemandPrice, _ := provider.OnDemandPrice(instanceType)
-		spotPrice, found := provider.SpotPrice(instanceType, "europe-west4-a")
-		if !found {
-			t.Errorf("Expected to find fallback spot price for %s instance type", instanceType)
-			continue
+		want, ok := embedded.Spot[instanceType]
+		if !ok || want == onDemandPrice*pricing.SpotFallbackRatio {
+			t.Fatalf("test needs an embedded spot price for %s that differs from the fallback", instanceType)
 		}
-		if spotPrice != onDemandPrice*0.4 {
-			t.Errorf("Expected fallback spot price %f for %s, got %f", onDemandPrice*0.4, instanceType, spotPrice)
+		if got, _ := provider.SpotPrice(instanceType, "europe-west4-a"); got != want {
+			t.Errorf("spot price for %s = %f, want embedded %f", instanceType, got, want)
 		}
 	}
 
@@ -168,5 +170,40 @@ func TestDefaultProvider_InstanceTypes(t *testing.T) {
 		if !slices.Contains(instanceTypes, testInstanceType) {
 			t.Errorf("%s not found in instance types list", testInstanceType)
 		}
+	}
+}
+
+func embeddedPrices(t *testing.T) instanceprice.Prices {
+	t.Helper()
+	raw, err := os.ReadFile("initial-prices.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Prices map[string]instanceprice.Prices `json:"prices"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	return file.Prices[testRegion]
+}
+
+type onDemandOnlyPricingClient struct{}
+
+func (onDemandOnlyPricingClient) FetchRegionPrices(_ context.Context, _ string) (instanceprice.Prices, error) {
+	return instanceprice.Prices{OnDemand: map[string]float64{"n2-standard-2": fakeOnDemandPrice}}, nil
+}
+
+func TestDefaultProvider_SpotPriceFallback(t *testing.T) {
+	provider, err := pricing.NewDefaultProvider(context.Background(), onDemandOnlyPricingClient{}, testRegion)
+	if err != nil {
+		t.Fatalf("NewDefaultProvider failed: %v", err)
+	}
+	if err := provider.UpdatePrices(context.Background()); err != nil {
+		t.Fatalf("UpdatePrices failed: %v", err)
+	}
+	got, ok := provider.SpotPrice("n2-standard-2", "europe-west4-a")
+	if want := fakeOnDemandPrice * pricing.SpotFallbackRatio; !ok || math.Abs(got-want) > 1e-12 {
+		t.Errorf("spot price = %f, %v; want fallback %f", got, ok, want)
 	}
 }

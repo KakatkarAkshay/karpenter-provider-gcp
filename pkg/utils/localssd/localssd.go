@@ -113,9 +113,10 @@ var table = map[string]entry{
 	"z4m": {perPartGiB: 14000},
 
 	// Bare-metal variants use 3000 GiB per partition (not 375 GiB)
-	"c4-highmem-288-lssd-metal":     {totalGiB: 18000}, // 6 × 3000 GiB
-	"c4-standard-288-lssd-metal":    {totalGiB: 18000}, // 6 × 3000 GiB
-	"z3-highmem-192-highlssd-metal": {totalGiB: 72000}, // 12 × 6000 GiB
+	"c4-highmem-288-lssd-metal":          {totalGiB: 18000}, // 6 × 3000 GiB
+	"c4-standard-288-lssd-metal":         {totalGiB: 18000}, // 6 × 3000 GiB
+	"z3-highmem-192-highlssd-metal":      {totalGiB: 72000}, // 12 × 6000 GiB
+	"z4d-highmem-384-standardlssd-metal": {totalGiB: 84000}, // 12 × 7000 GiB
 }
 
 // TotalGiB returns total local SSD capacity in GiB for the given machine type.

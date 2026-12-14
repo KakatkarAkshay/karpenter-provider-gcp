@@ -32,9 +32,14 @@ import (
 const cyclenerdURL = "https://gcloud-compute.com/machine-types-regions.csv"
 
 func getCyclenerdPrices(ctx context.Context, workDir string, noCache bool, cacheTTL time.Duration) (RegionPrices, error) {
-	return loadOrFetch(filepath.Join(workDir, "cyclenerd.json"), noCache, cacheTTL, func() (RegionPrices, error) {
-		return fetchCyclenerdPrices(ctx)
+	file, err := loadOrFetch(filepath.Join(workDir, "cyclenerd.json"), noCache, cacheTTL, func() (*priceFile, error) {
+		prices, err := fetchCyclenerdPrices(ctx)
+		return &priceFile{Prices: prices}, err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return file.Prices, nil
 }
 
 func fetchCyclenerdPrices(ctx context.Context) (RegionPrices, error) {

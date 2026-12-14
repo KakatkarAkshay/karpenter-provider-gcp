@@ -41,6 +41,7 @@ func TestTotalGiB(t *testing.T) {
 		{"z4d live migration boundary", "z4d-highmem-192-standardlssd", 12, 42000},
 		{"z4d large highlssd", "z4d-highmem-192-highlssd", 24, 84000},
 		{"z4d large standardlssd", "z4d-highmem-384-standardlssd", 24, 84000},
+		{"z4d metal", "z4d-highmem-384-standardlssd-metal", 12, 84000},
 		{"z4d zero partitions", "z4d-highmem-8-highlssd", 0, 0},
 
 		{"z4m smallest shape", "z4m-highmem-16", 1, 14000},

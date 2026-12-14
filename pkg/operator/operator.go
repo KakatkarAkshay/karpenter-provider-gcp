@@ -112,7 +112,7 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 		log.FromContext(ctx).Error(nil, "failed to initialize node pool template provider")
 		os.Exit(1)
 	}
-	billingClient, err := instanceprice.New(ctx)
+	billingClient, err := instanceprice.New(ctx, options.FromContext(ctx).ProjectID)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Failed to create GCP billing client")
 		os.Exit(1)

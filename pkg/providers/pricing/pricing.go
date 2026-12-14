@@ -99,7 +99,7 @@ func (p *DefaultProvider) Reset() error {
 
 	p.mu.Lock()
 	p.onDemandPrices = regionPrices.OnDemand
-	p.spotPrices = make(pricesStorage)
+	p.spotPrices = regionPrices.Spot
 	p.mu.Unlock()
 	return nil
 }
@@ -127,8 +127,8 @@ func (p *DefaultProvider) OnDemandPrice(instanceType string) (float64, bool) {
 	return price, ok
 }
 
-// SpotPrice ignores zone (GCP prices are regional).
-// Falls back to 40% of on-demand when no spot price is known.
+// SpotPrice ignores zone (GCP prices are regional). A type without a known spot
+// price falls back to SpotFallbackRatio of its on-demand price.
 func (p *DefaultProvider) SpotPrice(instanceType string, _ string) (float64, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

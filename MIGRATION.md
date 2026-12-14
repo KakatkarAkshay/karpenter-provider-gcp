@@ -24,6 +24,18 @@ Nothing changes for clusters with Shielded GKE Nodes enabled: the `kubelet-nodep
 - New VMs carry a NodeClaim UID label and the claim records the VM ID in `karpenter.k8s.gcp/instance-numeric-id`. Claims and VMs created earlier have neither, so a legacy request for them stays pending, and an unlabelled VM is no longer adopted by a new claim (`InstanceIncarnationUnknown`). There is no backfill.
 - **Not validated** on real GKE: the legacy path (it has unit tests only), certificate rotation and drain-time re-enrollment. See [Proposal 0015](proposals/0015-gce-instance-bound-csr-approval.md).
 
+### Prices come from the Cloud Billing Catalog API
+
+Karpenter now computes machine type prices from the Compute Engine SKUs of the [Cloud Billing Catalog API](https://cloud.google.com/billing/docs/reference/rest/v1/services.skus/list) instead of downloading them from the third-party `gcloud-compute.com`. The controller no longer needs egress to that site.
+
+**Action required:** enable the Cloud Billing API before upgrading, in the project of the controller's service account (the cluster project if you followed the installation guide). The [installation guide](docs/getting-started/installation.md) now enables it with the other required APIs:
+
+```sh
+gcloud services enable cloudbilling.googleapis.com
+```
+
+No new IAM role is needed: the catalog is public to any authenticated caller. Without the API, price refreshes fail and Karpenter keeps the prices embedded in its release.
+
 ## v0.9.0
 
 ### Upgrading from v0.8.0 or earlier: CSR approval is restricted
