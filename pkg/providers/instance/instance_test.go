@@ -581,16 +581,23 @@ func newFakeComputeProvider(t *testing.T, handler http.Handler) *DefaultProvider
 	)
 	require.NoError(t, err)
 	return &DefaultProvider{
-		projectID:      "test-project",
-		region:         "us-central1",
-		computeService: svc,
-		subnetProvider: emptySubnetProvider{},
-		gkeProvider:    &fakeGKEProvider{},
-		instanceCache:  cache.New(instanceCacheExpiration, instanceCacheExpiration),
+		projectID:         "test-project",
+		region:            "us-central1",
+		computeService:    svc,
+		subnetProvider:    emptySubnetProvider{},
+		gkeProvider:       &fakeGKEProvider{},
+		instanceCache:     cache.New(instanceCacheExpiration, instanceCacheExpiration),
+		bulkOperations:    cache.New(bulkOperationTTL, bulkOperationTTL),
+		bulkRejectedTypes: cache.New(time.Hour, time.Hour),
 		bootstrapProvider: bootstrapFunc(func(context.Context, string, string) (metadata.BootstrapRelease, error) {
 			return testLaunchImage(&v1alpha1.GCENodeClass{}).Bootstrap, nil
 		}),
 	}
+}
+
+// launchedMetadata is the metadata of a VM whose launch completed.
+func launchedMetadata() *compute.Metadata {
+	return &compute.Metadata{Items: []*compute.MetadataItems{{Key: metadata.KubeEnvKey, Value: ptr.To("KUBELET_VERSION: v1.36.4\n")}}}
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -3839,6 +3846,7 @@ func TestGetOrCreateInstance_AdoptsInstanceFromEarlierAttemptZone(t *testing.T) 
 				Zone:        "https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-f",
 				MachineType: "https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-f/machineTypes/e2-standard-16",
 				Status:      InstanceStatusRunning,
+				Metadata:    launchedMetadata(),
 			})
 			return
 		}
@@ -3871,9 +3879,10 @@ func TestGetOrCreateInstance_AdoptsInstanceInSelectedZone(t *testing.T) {
 			return
 		}
 		writeJSON(w, &compute.Instance{
-			Name:   "karpenter-default-sgfkv",
-			Zone:   "https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-c",
-			Status: InstanceStatusRunning,
+			Name:     "karpenter-default-sgfkv",
+			Zone:     "https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-c",
+			Status:   InstanceStatusRunning,
+			Metadata: launchedMetadata(),
 		})
 	}))
 

@@ -476,6 +476,7 @@ func runCreateScenario(t *testing.T, config createConfig) createResult { //nolin
 			if config.existingInstance {
 				items["zones/us-central1-a"] = compute.InstancesScopedList{Instances: []*compute.Instance{{
 					Name: "karpenter-claim", Id: 4321, Zone: "zones/us-central1-a", MachineType: "zones/us-central1-a/machineTypes/n2d-standard-4",
+					Metadata: launchedVMMetadata(),
 					Labels: map[string]string{
 						utils.SanitizeGCELabelValue(v1alpha1.LabelInstanceLocalSsdCount): "4",
 						utils.SanitizeGCELabelValue(utils.LabelNodeClaimUIDKey):          string(adoptedClaimUID),

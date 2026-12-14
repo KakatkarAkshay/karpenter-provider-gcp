@@ -322,6 +322,7 @@ func TestCreateWithPartialImages(t *testing.T) {
 						CreationTimestamp: "2025-04-01T00:00:00Z",
 						Status:            "RUNNING",
 						Scheduling:        &compute.Scheduling{ProvisioningModel: "SPOT"},
+						Metadata:          launchedVMMetadata(),
 						Labels: map[string]string{
 							utils.SanitizeGCELabelValue(utils.LabelNodeClaimUIDKey): string(claim.UID),
 						},
@@ -423,4 +424,10 @@ func TestCreateWithPartialImages(t *testing.T) {
 			require.Zero(t, failedLookup.insertions)
 		})
 	}
+}
+
+// launchedVMMetadata is the metadata of a VM whose launch completed.
+func launchedVMMetadata() *compute.Metadata {
+	kubeEnv := "KUBELET_VERSION: v1.36.4\n"
+	return &compute.Metadata{Items: []*compute.MetadataItems{{Key: "kube-env", Value: &kubeEnv}}}
 }

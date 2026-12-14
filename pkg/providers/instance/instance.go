@@ -79,6 +79,7 @@ const (
 var InsufficientCapacityErrorCodes = sets.NewString(
 	"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS",
 	"ZONE_RESOURCE_POOL_EXHAUSTED",
+	"REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS",
 	"IP_SPACE_EXHAUSTED_WITH_DETAILS",
 	"IP_SPACE_EXHAUSTED",
 	"MACHINE_TYPE_UNSUPPORTED",
@@ -123,6 +124,12 @@ type DefaultProvider struct {
 	// bulkFlexibleInsert routes launches through regional bulkInsert instead of
 	// the per-instance-type Instances.Insert loop. See bulk_insert.go.
 	bulkFlexibleInsert bool
+	// bulkOperations holds the bulk request of a NodeClaim UID whose outcome is
+	// unknown.
+	bulkOperations *cache.Cache
+	// bulkRejectedTypes holds the machine types GCE rejected in a node class's
+	// bulk request.
+	bulkRejectedTypes *cache.Cache
 }
 
 func NewProvider(clusterName, clusterLocation, region, projectID, defaultServiceAccount, computeDefaultSA string,
@@ -151,6 +158,8 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 		computeDefaultSA:         computeDefaultSA,
 		computeService:           computeService,
 		bulkFlexibleInsert:       len(bulkFlexibleInsert) > 0 && bulkFlexibleInsert[0],
+		bulkOperations:           cache.New(bulkOperationTTL, bulkOperationTTL),
+		bulkRejectedTypes:        cache.New(options.DefaultUnsupportedConfigurationTTL, options.DefaultUnsupportedConfigurationTTL),
 	}
 }
 
@@ -518,6 +527,9 @@ func (p *DefaultProvider) Adopt(ctx context.Context, nodeClaim *karpv1.NodeClaim
 	if err != nil {
 		return nil, cloudprovider.NewInsufficientCapacityError(err)
 	}
+	if err := p.checkAdoptable(ctx, existing, nodeClaim); err != nil {
+		return nil, err
+	}
 	return p.adoptExistingInstance(ctx, existing, numericID, resolveCapacityType(existing.Scheduling)), nil
 }
 
@@ -525,6 +537,7 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 	if len(instanceTypes) == 0 {
 		return nil, fmt.Errorf("no instance types provided")
 	}
+	ctx = withCreateStart(ctx, time.Now())
 
 	requirements := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
 	instanceTypes = orderInstanceTypesByPrice(instanceTypes, requirements)
@@ -576,7 +589,11 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 func (p *DefaultProvider) adoptEarlierInstance(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*Instance, error) {
 	instance, err := p.Adopt(ctx, nodeClaim)
 	if err != nil {
-		if errors.Is(err, ErrInstanceOwnershipConflict) {
+		if errors.Is(err, errBulkLaunchPending) {
+			// The bulk launch path resumes the tracked request.
+			return nil, nil
+		}
+		if _, retry := errors.AsType[*adoptionRetryError](err); retry || errors.Is(err, ErrInstanceOwnershipConflict) {
 			return nil, err
 		}
 		log.FromContext(ctx).Error(err, "failed to check if instance exists in region", "nodeClaim", nodeClaim.Name)
@@ -675,7 +692,7 @@ func (p *DefaultProvider) createWithBulkFlexibleInsert(ctx context.Context, node
 	instance, handled, err := p.tryCreateViaBulkFlexibleInsert(ctx, nodeClass, nodeClaim, instanceTypes, capacityType, freeIPs)
 	if !handled {
 		log.FromContext(ctx).V(1).Info("bulk flexible insert not applicable, falling back to per-instance-type insert",
-			"nodeClaim", nodeClaim.Name)
+			"nodeClaim", nodeClaim.Name, "reason", err)
 		return false, nil, nil, nil
 	}
 	if err != nil && cloudprovider.IsInsufficientCapacityError(err) && !isTerminalCreateError(err) {
@@ -740,6 +757,9 @@ func (p *DefaultProvider) getOrCreateInstance(ctx context.Context, nodeClaim *ka
 		if exists {
 			if _, err := adoptedNumericID(existing, nodeClaim); err != nil {
 				return nil, "", false, cloudprovider.NewInsufficientCapacityError(err)
+			}
+			if err := p.checkAdoptable(ctx, existing, nodeClaim); err != nil {
+				return nil, "", false, err
 			}
 			if candidate != zone {
 				log.FromContext(ctx).Info("adopting instance from an earlier attempt instead of creating a duplicate in another zone",
