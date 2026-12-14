@@ -1,5 +1,28 @@
 # Handoff: regional bulkInsert with instance flexibility
 
+## Status of §5 (2026-12-15 IST, implementing agent)
+
+**Done** (code and unit tests only; `make ci` passes on every branch; commits are DCO-signed off but **not GPG-signed**, so re-sign them before any PR):
+
+- §5.1 on this ref, as two commits after the `handoff/` commit:
+  - `feat(instance): launch through regional bulkInsert and set machine metadata after placement`. Files: `bulk_request.go` (rendering, ranks, request grouping, `requestId`), `bulk_insert.go` (orchestration, 2 min per capacity type, resume of an unknown outcome with the same `requestId`), `bulk_metadata.go` (watch for the VM, membership/zone check, `setMetadata` with fingerprint and 412 retry, adoption checks) and `bulk_failure.go` (stockout, quota metric, unsupported, 400, IP exhaustion, 5xx). Every adoption site skips `STOPPING`/`TERMINATED` VMs and deletes a VM without `kube-env` unless a tracked bulk request may still complete it. The prototype's `BulkFlexibleInsert` gate is still there; removing it is a later PR.
+  - `perf(nodepooltemplate): reuse the resolved source template for 30s`. Concurrent resolutions share one walk.
+- §5.2: the source template is now cached; cluster config, zones and bootstrap release were already cached; bulk candidates render concurrently. The time from `Create` entry to the bulkInsert call is logged as `sinceCreate` on `Creating instance via regional bulkInsert`.
+- §5.3, each on its own branch from upstream `main` `e0038fc2`:
+  - `fix/disk-category-instance-types`: the instance type catalog drops types that cannot attach an explicit boot or data disk category.
+  - `fix/n2-hyperdisk-compatibility`: N2 loses Hyperdisk Balanced, and keeps Hyperdisk Extreme only on predefined types with at least 80 vCPUs ([N2 disks](https://cloud.google.com/compute/docs/general-purpose-machines#n2_disks)).
+
+**Not done:** the report to the PD CSI driver project about N2; the per-request rate limiter, permission fallback, metrics and gate removal (later PRs); proposal evidence; everything that needs Compute Engine.
+
+**Claude must verify on a cluster:**
+
+1. `setMetadata` lands before the guest reads `kube-env` on every launch of the benchmark. Check the serial console for a boot that started without it.
+2. Real bulk error shapes match `bulk_failure.go`: quota `metricName` (`CPUS`, `PREEMPTIBLE_CPUS`, `<FAMILY>_CPUS`, GPU, `LOCAL_SSD`), `MACHINE_TYPE_UNSUPPORTED` naming a member type, `VM_MIN_COUNT_NOT_REACHED` beside the real cause, and `REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS`.
+3. The controller's service account can call `regionOperations.get`, `instances.setMetadata` and `instances.list` with a filter.
+4. Resending the same `requestId` after a controller restart does not create a second VM.
+5. `sinceCreate` against the 1.8s baseline, then the 5-launch benchmark.
+6. A VM placed in a zone or type outside the request is deleted (unit-tested only).
+
 Written 2026-12-14 (IST). Re-verify everything before acting.
 
 ## 0. Getting the work
