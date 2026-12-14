@@ -1826,3 +1826,30 @@ func TestListFailsWhenFirstRefreshFails(t *testing.T) {
 		t.Fatal("List hung after the first refresh failed")
 	}
 }
+
+func TestListFiltersInstanceTypesByExplicitDiskCategory(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	p := newTestProvider()
+	for _, name := range []string{"n4-standard-4", "e2-standard-4", "zz9-standard-4"} {
+		p.instanceTypesByName[name] = &computepb.MachineType{Name: lo.ToPtr(name), GuestCpus: lo.ToPtr[int32](4), MemoryMb: lo.ToPtr[int32](16384)}
+		p.instanceTypesOfferings[name] = sets.New("us-central1-a")
+	}
+
+	for _, tc := range []struct {
+		name  string
+		disks []v1alpha1.Disk
+		want  []string
+	}{
+		{name: "no disks", want: []string{"e2-standard-4", "n2-standard-4", "n4-standard-4", "zz9-standard-4"}},
+		{name: "boot disk without category", disks: []v1alpha1.Disk{{Boot: true, SizeGiB: 50}}, want: []string{"e2-standard-4", "n2-standard-4", "n4-standard-4", "zz9-standard-4"}},
+		{name: "pd-balanced boot disk", disks: []v1alpha1.Disk{{Boot: true, SizeGiB: 50, Category: "pd-balanced"}}, want: []string{"e2-standard-4", "n2-standard-4", "zz9-standard-4"}},
+		{name: "hyperdisk-balanced boot disk", disks: []v1alpha1.Disk{{Boot: true, SizeGiB: 50, Category: "hyperdisk-balanced"}}, want: []string{"n2-standard-4", "n4-standard-4", "zz9-standard-4"}},
+		{name: "pd-ssd data disk", disks: []v1alpha1.Disk{{Boot: true, SizeGiB: 50}, {SizeGiB: 100, Category: "pd-ssd"}}, want: []string{"e2-standard-4", "n2-standard-4", "zz9-standard-4"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			its, err := p.List(ctx, &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{Disks: tc.disks}})
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.want, lo.Uniq(lo.Map(its, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })))
+		})
+	}
+}

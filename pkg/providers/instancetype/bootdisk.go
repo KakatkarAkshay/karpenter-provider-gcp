@@ -148,3 +148,21 @@ func defaultBootDiskType(instanceType string) (v1alpha1.DiskCategory, error) {
 	return "", fmt.Errorf("cannot choose a default boot disk type for machine type %q: machine family %q supports %s, none of %v",
 		instanceType, disktype.Family(instanceType), strings.Join(supported, ", "), defaultBootDiskTypes)
 }
+
+// unsupportedDiskCategory returns the first disk category the node class sets explicitly that
+// the machine type cannot attach. ok is false when there is one. A machine family with no known
+// disk compatibility is not filtered.
+func unsupportedDiskCategory(nodeClass *v1alpha1.GCENodeClass, instanceType string) (v1alpha1.DiskCategory, bool) {
+	if nodeClass == nil {
+		return "", true
+	}
+	if _, known := disktype.LabelsForInstanceType(instanceType); !known {
+		return "", true
+	}
+	for _, disk := range nodeClass.Spec.Disks {
+		if disk.Category != "" && !disktype.SupportsDiskType(instanceType, string(disk.Category)) {
+			return disk.Category, false
+		}
+	}
+	return "", true
+}
