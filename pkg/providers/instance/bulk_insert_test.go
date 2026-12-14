@@ -21,12 +21,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 	compute "google.golang.org/api/compute/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -83,192 +87,96 @@ func bulkTestNodeClass() *v1alpha1.GCENodeClass {
 	}
 }
 
-func TestBulkCompatibilityKey(t *testing.T) {
-	t.Parallel()
-
-	nodeClass := bulkTestNodeClass()
-
-	amdKey, ok := bulkCompatibilityKey(bulkTestInstanceType("n2-standard-16", "amd64", 1.0, false), nodeClass)
-	require.True(t, ok)
-
-	// Same arch/image/GPU-ness collapses to the same key, so these may share a
-	// single bulk request body.
-	sameKey, ok := bulkCompatibilityKey(bulkTestInstanceType("n2-highmem-16", "amd64", 2.0, false), nodeClass)
-	require.True(t, ok)
-	require.Equal(t, amdKey, sameKey)
-
-	// Machine families with different bootstrap disk labels cannot share a body.
-	differentMetadataKey, ok := bulkCompatibilityKey(bulkTestInstanceType("n2d-standard-16", "amd64", 2.0, false), nodeClass)
-	require.True(t, ok)
-	require.NotEqual(t, amdKey, differentMetadataKey)
-
-	differentFamily := bulkTestInstanceType("n2-custom-16", "amd64", 2.0, false)
-	differentFamily.Requirements.Add(scheduling.NewRequirement(v1alpha1.LabelInstanceFamily, corev1.NodeSelectorOpIn, "n2-custom"))
-	differentFamilyKey, ok := bulkCompatibilityKey(differentFamily, nodeClass)
-	require.True(t, ok)
-	require.NotEqual(t, amdKey, differentFamilyKey)
-
-	// A different architecture resolves a different boot image and must not be
-	// bundled — otherwise an arm64 machine would boot the amd64 image.
-	armKey, ok := bulkCompatibilityKey(bulkTestInstanceType("t2a-standard-16", "arm64", 1.0, false), nodeClass)
-	require.True(t, ok)
-	require.NotEqual(t, amdKey, armKey)
-
-	// GPU types get different scheduling/metadata and must not be bundled.
-	gpuKey, ok := bulkCompatibilityKey(bulkTestInstanceType("a2-highgpu-1g", "amd64", 5.0, true), nodeClass)
-	require.True(t, ok)
-	require.NotEqual(t, amdKey, gpuKey)
-
-	// No matching image -> not eligible for the bulk path.
-	empty := &v1alpha1.GCENodeClass{}
-	_, ok = bulkCompatibilityKey(bulkTestInstanceType("n2-standard-16", "amd64", 1.0, false), empty)
-	require.False(t, ok)
-
-	_, ok = bulkCompatibilityKey(bulkTestInstanceType("n4d-highcpu-8", "amd64", 1.0, false), nodeClass)
-	require.False(t, ok)
+func bulkTestCandidate(machineType, signature string, price float64, zones ...string) bulkCandidate {
+	return bulkCandidate{machineType: machineType, signature: signature, price: price, zones: zones}
 }
 
-func TestFirstBulkCompatibleInstanceType_SkipsIncompatibleDiskType(t *testing.T) {
+func TestGroupBulkCandidates_SharesRequestAcrossMatchingSignatures(t *testing.T) {
 	t.Parallel()
 
-	instanceTypes := []*cloudprovider.InstanceType{
-		bulkTestInstanceType("n4d-highcpu-8", "amd64", 1.0, false),
-		bulkTestInstanceType("n2-standard-16", "amd64", 2.0, false),
-	}
+	batches := groupBulkCandidates([]bulkCandidate{
+		bulkTestCandidate("n2-highmem-8", "highmem-8", 0.2, "us-central1-a"),
+		bulkTestCandidate("n2-standard-8", "standard-8", 0.1, "us-central1-a"),
+		bulkTestCandidate("e2-standard-8", "standard-8", 0.1, "us-central1-c"),
+		bulkTestCandidate("n2d-standard-8", "standard-8", 0.09, "us-central1-a", "us-central1-b"),
+	})
 
-	instanceType, _, ok := firstBulkCompatibleInstanceType(instanceTypes, bulkTestNodeClass())
-	require.True(t, ok)
-	require.Equal(t, "n2-standard-16", instanceType.Name)
+	require.Len(t, batches, 2)
+	require.Equal(t, []string{"n2d-standard-8", "n2-standard-8", "e2-standard-8"}, batches[0].machineTypes)
+	require.Equal(t, [][]string{{"n2d-standard-8"}, {"n2-standard-8", "e2-standard-8"}}, batches[0].tiers)
+	require.Equal(t, []string{"us-central1-a", "us-central1-b", "us-central1-c"}, batches[0].zones)
+	require.Equal(t, []string{"n2-highmem-8"}, batches[1].machineTypes)
+
+	policy := batches[0].flexibilityPolicy()
+	require.Equal(t, compute.InstanceFlexibilityPolicyInstanceSelection{MachineTypes: []string{"n2d-standard-8"}, Rank: 0}, policy.InstanceSelections["rank-0"])
+	require.Equal(t, compute.InstanceFlexibilityPolicyInstanceSelection{MachineTypes: []string{"n2-standard-8", "e2-standard-8"}, Rank: 1}, policy.InstanceSelections["rank-1"])
 }
 
-func TestBuildInstanceFlexibilityPolicy_RanksByPriceTier(t *testing.T) {
+func TestGroupBulkCandidates_MergesZonesOfOneMachineType(t *testing.T) {
 	t.Parallel()
 
-	nodeClass := bulkTestNodeClass()
-	reqs := scheduling.NewRequirements()
+	batches := groupBulkCandidates([]bulkCandidate{
+		bulkTestCandidate("g2-standard-8", "g2", 1, "us-central1-a"),
+		bulkTestCandidate("g2-standard-8", "g2", 1.1, "us-central1-b"),
+	})
 
-	// Price-ordered, as Create() supplies them. Two types share a price and so
-	// must land in the same rank tier.
-	instanceTypes := []*cloudprovider.InstanceType{
-		bulkTestInstanceType("n2-standard-16", "amd64", 1.0, false),
-		bulkTestInstanceType("n2-standard-16", "amd64", 1.0, false),
-		bulkTestInstanceType("n2-highmem-16", "amd64", 1.0, false),
-		bulkTestInstanceType("n2-highmem-16", "amd64", 1.0, false),
-		bulkTestInstanceType("n2-highcpu-16", "amd64", 2.0, false),
-	}
-
-	key, ok := bulkCompatibilityKey(instanceTypes[0], nodeClass)
-	require.True(t, ok)
-
-	policy, bundled := buildInstanceFlexibilityPolicy(instanceTypes, nodeClass, key, reqs)
-	require.ElementsMatch(t, []string{"n2-standard-16", "n2-highmem-16", "n2-highcpu-16"}, bundled)
-	require.Len(t, policy.InstanceSelections, 2)
-
-	// Cheapest tier is rank 0 and capacity-optimizes across both equally priced types.
-	rank0 := policy.InstanceSelections["rank-0"]
-	require.EqualValues(t, 0, rank0.Rank)
-	require.ElementsMatch(t, []string{"n2-standard-16", "n2-highmem-16"}, rank0.MachineTypes)
-
-	// The pricier type is only used as a capacity fallback.
-	rank1 := policy.InstanceSelections["rank-1"]
-	require.EqualValues(t, 1, rank1.Rank)
-	require.Equal(t, []string{"n2-highcpu-16"}, rank1.MachineTypes)
+	require.Len(t, batches, 1)
+	require.Equal(t, []string{"g2-standard-8"}, batches[0].machineTypes)
+	require.Equal(t, []string{"us-central1-a", "us-central1-b"}, batches[0].zones)
 }
 
-func TestBuildInstanceFlexibilityPolicy_ExcludesIncompatibleTypes(t *testing.T) {
+func TestGroupBulkCandidates_SplitsAtGCELimits(t *testing.T) {
 	t.Parallel()
 
-	nodeClass := bulkTestNodeClass()
-	reqs := scheduling.NewRequirements()
-
-	instanceTypes := []*cloudprovider.InstanceType{
-		bulkTestInstanceType("n2-standard-16", "amd64", 1.0, false),
-		bulkTestInstanceType("t2a-standard-16", "arm64", 1.0, false), // different image
-		bulkTestInstanceType("a2-highgpu-1g", "amd64", 1.5, true),    // GPU
-		bulkTestInstanceType("n2-highcpu-16", "amd64", 2.0, false),
-	}
-
-	key, ok := bulkCompatibilityKey(instanceTypes[0], nodeClass)
-	require.True(t, ok)
-
-	_, bundled := buildInstanceFlexibilityPolicy(instanceTypes, nodeClass, key, reqs)
-	require.Equal(t, []string{"n2-standard-16", "n2-highcpu-16"}, bundled)
-}
-
-func TestBuildInstanceFlexibilityPolicy_CapsAtMaxInstanceTypes(t *testing.T) {
-	t.Parallel()
-
-	nodeClass := bulkTestNodeClass()
-	reqs := scheduling.NewRequirements()
-
-	instanceTypes := make([]*cloudprovider.InstanceType, 0, maxInstanceTypes+5)
-	for i := range maxInstanceTypes + 5 {
-		instanceTypes = append(instanceTypes, bulkTestInstanceType(fmt.Sprintf("n2-standard-%d", i), "amd64", 1.0, false))
-	}
-
-	key, ok := bulkCompatibilityKey(instanceTypes[0], nodeClass)
-	require.True(t, ok)
-
-	policy, bundled := buildInstanceFlexibilityPolicy(instanceTypes, nodeClass, key, reqs)
-	require.Len(t, bundled, maxInstanceTypes)
-	require.Len(t, policy.InstanceSelections, 1)
-}
-
-func TestBuildInstanceFlexibilityPolicy_CapsAtMaxInstanceSelections(t *testing.T) {
-	t.Parallel()
-
-	nodeClass := bulkTestNodeClass()
-	instanceTypes := make([]*cloudprovider.InstanceType, 0, maxInstanceSelections+5)
+	var candidates []bulkCandidate
 	for i := range maxInstanceSelections + 5 {
-		instanceTypes = append(instanceTypes, bulkTestInstanceType(fmt.Sprintf("n2-standard-%d", i), "amd64", float64(i+1), false))
+		candidates = append(candidates, bulkTestCandidate(fmt.Sprintf("type-%d", i), "same", float64(i), "us-central1-a"))
 	}
 
-	key, ok := bulkCompatibilityKey(instanceTypes[0], nodeClass)
-	require.True(t, ok)
+	batches := groupBulkCandidates(candidates)
 
-	policy, bundled := buildInstanceFlexibilityPolicy(instanceTypes, nodeClass, key, scheduling.NewRequirements())
-	require.Len(t, policy.InstanceSelections, maxInstanceSelections)
-	require.Len(t, bundled, maxInstanceSelections)
+	require.Len(t, batches, 2)
+	require.Len(t, batches[0].machineTypes, maxInstanceTypes)
+	require.Len(t, batches[0].tiers, maxInstanceSelections)
+	require.Equal(t, "type-0", batches[0].machineTypes[0])
+	require.Equal(t, []string{"type-20", "type-21", "type-22", "type-23", "type-24"}, batches[1].machineTypes)
 }
 
-func TestBuildBulkCandidateBatches_ExhaustsAllCandidates(t *testing.T) {
+func TestBulkSignature_KeepsFamiliesApartForFamilySpecificSettings(t *testing.T) {
 	t.Parallel()
 
-	instanceTypes := make([]*cloudprovider.InstanceType, 0, maxInstanceSelections*2+5)
-	for i := range maxInstanceSelections*2 + 5 {
-		instanceTypes = append(instanceTypes, bulkTestInstanceType(fmt.Sprintf("n2-standard-%d", i), "amd64", float64(i+1), false))
-	}
-	batches := buildBulkCandidateBatches(instanceTypes, bulkTestNodeClass(), scheduling.NewRequirements())
+	n2 := bulkTestInstanceType("n2-standard-8", "amd64", 1, false)
+	n2.Requirements.Add(scheduling.NewRequirement(v1alpha1.LabelInstanceFamily, corev1.NodeSelectorOpIn, "n2"))
+	n2d := bulkTestInstanceType("n2d-standard-8", "amd64", 1, false)
+	n2d.Requirements.Add(scheduling.NewRequirement(v1alpha1.LabelInstanceFamily, corev1.NodeSelectorOpIn, "n2d"))
 
-	require.Len(t, batches, 3)
-	require.Len(t, batches[0].instanceTypes, maxInstanceSelections)
-	require.Len(t, batches[1].instanceTypes, maxInstanceSelections)
-	require.Len(t, batches[2].instanceTypes, 5)
-	var names []string
-	for _, batch := range batches {
-		names = append(names, lo.Map(batch.instanceTypes, func(instanceType *cloudprovider.InstanceType, _ int) string {
-			return instanceType.Name
-		})...)
+	plain := &compute.InstanceProperties{Tags: &compute.Tags{Items: []string{"node"}}}
+	plainN2, err := bulkSignature(plain, n2)
+	require.NoError(t, err)
+	plainN2D, err := bulkSignature(plain, n2d)
+	require.NoError(t, err)
+	require.Equal(t, plainN2, plainN2D)
+
+	for name, properties := range map[string]*compute.InstanceProperties{
+		"min CPU platform":          {MinCpuPlatform: "Intel Ice Lake"},
+		"advanced machine features": {AdvancedMachineFeatures: &compute.AdvancedMachineFeatures{EnableNestedVirtualization: true}},
+		"confidential VM":           {ConfidentialInstanceConfig: &compute.ConfidentialInstanceConfig{EnableConfidentialCompute: true}},
+	} {
+		forN2, err := bulkSignature(properties, n2)
+		require.NoError(t, err)
+		forN2D, err := bulkSignature(properties, n2d)
+		require.NoError(t, err)
+		require.NotEqual(t, forN2, forN2D, name)
 	}
-	require.Len(t, names, len(instanceTypes))
-	require.Equal(t, instanceTypes[0].Name, names[0])
-	require.Equal(t, instanceTypes[len(instanceTypes)-1].Name, names[len(names)-1])
 }
 
-func TestBuildBulkCandidateBatches_PreservesOrderAcrossCompatibilityGroups(t *testing.T) {
+func TestSupportsNodeClassDisks(t *testing.T) {
 	t.Parallel()
 
-	instanceTypes := []*cloudprovider.InstanceType{
-		bulkTestInstanceType("n2-standard-16", "amd64", 1, false),
-		bulkTestInstanceType("n2d-standard-16", "amd64", 2, false),
-		bulkTestInstanceType("n2-highcpu-16", "amd64", 3, false),
-	}
-	batches := buildBulkCandidateBatches(instanceTypes, bulkTestNodeClass(), scheduling.NewRequirements())
-
-	require.Len(t, batches, 3)
-	require.Equal(t, "n2-standard-16", batches[0].instanceTypes[0].Name)
-	require.Equal(t, "n2d-standard-16", batches[1].instanceTypes[0].Name)
-	require.Equal(t, "n2-highcpu-16", batches[2].instanceTypes[0].Name)
+	nodeClass := bulkTestNodeClass()
+	require.True(t, supportsNodeClassDisks(bulkTestInstanceType("n2-standard-8", "amd64", 1, false), nodeClass))
+	require.False(t, supportsNodeClassDisks(bulkTestInstanceType("n4-standard-8", "amd64", 1, false), nodeClass))
+	require.True(t, supportsNodeClassDisks(bulkTestInstanceType("n4-standard-8", "amd64", 1, false), &v1alpha1.GCENodeClass{}))
 }
 
 func TestBulkZones_SkipsUnavailableAndIncompatibleOfferings(t *testing.T) {
@@ -293,21 +201,22 @@ func TestBulkZones_SkipsUnavailableAndIncompatibleOfferings(t *testing.T) {
 	require.Equal(t, []string{"us-central1-b"}, zones)
 }
 
-func TestOfferingPriceInZone(t *testing.T) {
+func TestCheapestPriceInZones(t *testing.T) {
 	t.Parallel()
 
 	instanceType := bulkTestInstanceType("n2-standard-16", "amd64", 1, false)
 	instanceType.Offerings = append(instanceType.Offerings, &cloudprovider.Offering{
 		Available: true,
-		Price:     2,
+		Price:     0.5,
 		Requirements: scheduling.NewRequirements(
 			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-central1-b"),
 		),
 	})
 
-	require.Equal(t, 1.0, offeringPriceInZone(instanceType, scheduling.NewRequirements(), "us-central1-a"))
-	require.Equal(t, 2.0, offeringPriceInZone(instanceType, scheduling.NewRequirements(), "us-central1-b"))
-	require.Equal(t, math.MaxFloat64, offeringPriceInZone(instanceType, scheduling.NewRequirements(), "us-central1-c"))
+	reqs := scheduling.NewRequirements()
+	require.Equal(t, 1.0, cheapestPriceInZones(instanceType, reqs, karpv1.CapacityTypeSpot, []string{"us-central1-a"}))
+	require.Equal(t, 0.5, cheapestPriceInZones(instanceType, reqs, karpv1.CapacityTypeSpot, []string{"us-central1-a", "us-central1-b"}))
+	require.Equal(t, math.MaxFloat64, cheapestPriceInZones(instanceType, reqs, karpv1.CapacityTypeSpot, []string{"us-central1-c"}))
 }
 
 func TestBulkCreatedInstance_PreservesRequestedImage(t *testing.T) {
@@ -372,14 +281,10 @@ func TestInstancePropertiesFromInstance(t *testing.T) {
 func TestBuildBulkInsertResource_WireFormat(t *testing.T) {
 	t.Parallel()
 
-	nodeClass := bulkTestNodeClass()
-	instanceTypes := []*cloudprovider.InstanceType{
-		bulkTestInstanceType("n2-standard-16", "amd64", 1.0, false),
-		bulkTestInstanceType("n2-highcpu-16", "amd64", 2.0, false),
-	}
-	key, ok := bulkCompatibilityKey(instanceTypes[0], nodeClass)
-	require.True(t, ok)
-	policy, _ := buildInstanceFlexibilityPolicy(instanceTypes, nodeClass, key, scheduling.NewRequirements())
+	policy := groupBulkCandidates([]bulkCandidate{
+		bulkTestCandidate("n2-standard-16", "same", 1.0, "us-central1-a"),
+		bulkTestCandidate("n2-highcpu-16", "same", 2.0, "us-central1-a"),
+	})[0].flexibilityPolicy()
 
 	props := instancePropertiesFromInstance(&compute.Instance{
 		MachineType: "zones/us-central1-a/machineTypes/n2-standard-16",
@@ -455,4 +360,150 @@ func TestBulkLocationPolicy_AllowsEligibleZoneMissingFromRegionListing(t *testin
 	policy := bulkLocationPolicy([]string{"us-central1-a"}, []string{"us-central1-b"})
 	require.Equal(t, "ALLOW", policy.Locations["zones/us-central1-a"].Preference)
 	require.Equal(t, "DENY", policy.Locations["zones/us-central1-b"].Preference)
+}
+
+func bulkSpotInstanceType(name, family string, price float64, kubeReservedMemory string, zones ...string) *cloudprovider.InstanceType {
+	instanceType := makeNonGPUIT()
+	instanceType.Name = name
+	instanceType.Requirements.Add(
+		scheduling.NewRequirement(v1alpha1.LabelInstanceFamily, corev1.NodeSelectorOpIn, family),
+		scheduling.NewRequirement(v1alpha1.LabelInstanceLocalSsdCount, corev1.NodeSelectorOpIn, "0"),
+	)
+	instanceType.Overhead.KubeReserved = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(kubeReservedMemory)}
+	instanceType.Offerings = nil
+	for _, zone := range zones {
+		instanceType.Offerings = append(instanceType.Offerings, &cloudprovider.Offering{
+			Available: true,
+			Price:     price,
+			Requirements: scheduling.NewRequirements(
+				scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeSpot),
+				scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zone),
+			),
+		})
+	}
+	return instanceType
+}
+
+// TestCreate_BulkInsertOffersSameShapeMachineTypesAcrossFamiliesAndZones checks
+// that one bulk request carries every machine type whose rendered properties
+// match, in every zone that offers one of them. Families with the same disk
+// support share a request; n2d, which also supports Hyperdisk Throughput,
+// gets its own, tried first because it is cheapest.
+func TestCreate_BulkInsertOffersSameShapeMachineTypesAcrossFamiliesAndZones(t *testing.T) {
+	t.Parallel()
+
+	request, instance := createViaFakeBulkInsert(t, spotOrOnDemandNodeClaim())
+
+	require.Equal(t, "e2-standard-8", instance.Type)
+	require.Equal(t, "us-central1-b", instance.Location)
+	require.Equal(t, []string{"c2d-standard-8"}, request.InstanceFlexibilityPolicy.InstanceSelections["rank-0"].MachineTypes)
+	require.ElementsMatch(t, []string{"n1-standard-8", "e2-standard-8"}, request.InstanceFlexibilityPolicy.InstanceSelections["rank-1"].MachineTypes)
+	require.Len(t, request.InstanceFlexibilityPolicy.InstanceSelections, 2)
+	require.Equal(t, map[string]compute.LocationPolicyLocation{
+		"zones/us-central1-a": {Preference: "ALLOW"},
+		"zones/us-central1-b": {Preference: "ALLOW"},
+		"zones/us-central1-c": {Preference: "DENY"},
+	}, request.LocationPolicy.Locations)
+
+	values := map[string]string{}
+	for _, item := range request.InstanceProperties.Metadata.Items {
+		values[item.Key] = lo.FromPtr(item.Value)
+	}
+	require.Contains(t, values["kube-env"], "\nZONE: us-central1\n")
+	require.NotContains(t, values["kube-env"], v1alpha1.LabelGKEMachineFamily)
+	require.NotContains(t, values["kube-labels"], v1alpha1.LabelGKEMachineFamily)
+	require.Contains(t, values["kube-labels"], "disk-type.gke.io/pd-balanced=true")
+}
+
+// TestCreate_BulkInsertKeepsNodeClaimZoneRequirement covers a pod bound to a
+// zonal volume: core adds the volume's zone to the NodeClaim requirements, and
+// the request must not allow any other zone.
+func TestCreate_BulkInsertKeepsNodeClaimZoneRequirement(t *testing.T) {
+	t.Parallel()
+
+	nodeClaim := spotOrOnDemandNodeClaim()
+	nodeClaim.Spec.Requirements = append(nodeClaim.Spec.Requirements, karpv1.NodeSelectorRequirementWithMinValues{
+		Key:      corev1.LabelTopologyZone,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{"us-central1-a"},
+	})
+
+	request, _ := createViaFakeBulkInsert(t, nodeClaim)
+
+	require.Equal(t, map[string]compute.LocationPolicyLocation{
+		"zones/us-central1-a": {Preference: "ALLOW"},
+		"zones/us-central1-b": {Preference: "DENY"},
+		"zones/us-central1-c": {Preference: "DENY"},
+	}, request.LocationPolicy.Locations)
+	require.Equal(t, []string{"c2d-standard-8"}, request.InstanceFlexibilityPolicy.InstanceSelections["rank-0"].MachineTypes)
+	require.Equal(t, []string{"n1-standard-8"}, request.InstanceFlexibilityPolicy.InstanceSelections["rank-1"].MachineTypes)
+}
+
+// createViaFakeBulkInsert launches nodeClaim against a fake GCE API that
+// rejects the n2d request for capacity, then reports an e2-standard-8 in
+// us-central1-b as the VM the next request created. It returns that request.
+func createViaFakeBulkInsert(t *testing.T, nodeClaim *karpv1.NodeClaim) (compute.BulkInsertInstanceResource, *Instance) {
+	t.Helper()
+
+	var mu sync.Mutex
+	var requests []compute.BulkInsertInstanceResource
+	p := newFakeComputeProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/regions/us-central1/instances/bulkInsert"):
+			var resource compute.BulkInsertInstanceResource
+			if err := json.NewDecoder(r.Body).Decode(&resource); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			requests = append(requests, resource)
+			mu.Unlock()
+			if lo.ContainsBy(lo.Values(resource.InstanceFlexibilityPolicy.InstanceSelections), func(selection compute.InstanceFlexibilityPolicyInstanceSelection) bool {
+				return lo.Contains(selection.MachineTypes, "n2d-standard-8")
+			}) {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]any{"error": map[string]any{"errors": []map[string]string{{"reason": "ZONE_RESOURCE_POOL_EXHAUSTED"}}}})
+				return
+			}
+			writeJSON(w, map[string]any{"name": "op-bulk", "status": "DONE"})
+		case strings.HasSuffix(r.URL.Path, "/regions/us-central1/operations/op-bulk"):
+			writeJSON(w, map[string]any{"name": "op-bulk", "status": "DONE"})
+		case strings.HasSuffix(r.URL.Path, "/regions/us-central1"):
+			writeJSON(w, map[string]any{"zones": []string{"zones/us-central1-a", "zones/us-central1-b", "zones/us-central1-c"}})
+		case strings.HasSuffix(r.URL.Path, "/aggregated/instances"):
+			mu.Lock()
+			launched := len(requests) > 1
+			mu.Unlock()
+			if !launched {
+				writeJSON(w, map[string]any{})
+				return
+			}
+			writeJSON(w, map[string]any{"items": map[string]any{"zones/us-central1-b": map[string]any{"instances": []map[string]any{{
+				"name":        "karpenter-flexible",
+				"id":          "2002",
+				"machineType": "zones/us-central1-b/machineTypes/e2-standard-8",
+				"zone":        "zones/us-central1-b",
+				"labels":      map[string]string{"karpenter-sh-nodeclaim-uid": "uid-1"},
+			}}}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	useFakeCreateDependencies(p, "us-central1-a", "us-central1-b", "us-central1-c")
+	p.bulkFlexibleInsert = true
+
+	nodeClaim.Name = "flexible"
+	nodeClaim.UID = "uid-1"
+	instance, err := p.Create(context.Background(), imagesReadyNodeClass(), nodeClaim, []*cloudprovider.InstanceType{
+		bulkSpotInstanceType("n2-standard-16", "n2", 0.2, "2Gi", "us-central1-a"),
+		bulkSpotInstanceType("n1-standard-8", "n1", 0.1, "1Gi", "us-central1-a"),
+		bulkSpotInstanceType("c2d-standard-8", "c2d", 0.09, "1Gi", "us-central1-a"),
+		bulkSpotInstanceType("e2-standard-8", "e2", 0.1, "1Gi", "us-central1-b"),
+		bulkSpotInstanceType("n2d-standard-8", "n2d", 0.08, "1Gi", "us-central1-a"),
+	})
+	require.NoError(t, err)
+	require.Len(t, requests, 2)
+	require.Equal(t, []string{"n2d-standard-8"}, requests[0].InstanceFlexibilityPolicy.InstanceSelections["rank-0"].MachineTypes,
+		"n2d also supports Hyperdisk Throughput, so its disk-type labels differ and it cannot share the request")
+	return requests[1], instance
 }

@@ -28,6 +28,7 @@ import (
 
 	"github.com/samber/lo"
 	compute "google.golang.org/api/compute/v1"
+	"google.golang.org/api/container/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -37,23 +38,18 @@ import (
 
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/disktype"
-	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
 )
 
 // tryCreateViaBulkFlexibleInsert launches a node via regional bulkInsert with
-// count=1, letting GCE pick the machine type from the ranked candidate set by
-// capacity. handled=false means the caller must fall back to the
-// per-instance-type loop; when handled is true, err is the final outcome.
-//
-//nolint:gocyclo // linear eligibility checks followed by the ranked batch loop
+// count=1. Each request offers GCE every candidate machine type that renders
+// the same instance properties, ranked by price, in every eligible zone that
+// offers one of them, and GCE places the VM by capacity. handled=false means
+// the caller must fall back to the per-instance-type loop; when handled is
+// true, err is the final outcome.
 func (p *DefaultProvider) tryCreateViaBulkFlexibleInsert(
 	ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim,
 	instanceTypes []*cloudprovider.InstanceType, capacityType string, freeIPs map[string]int64,
 ) (instance *Instance, handled bool, err error) {
-	reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
-	reqs[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(
-		karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType,
-	)
 	zones, err := p.bulkZones(ctx, nodeClaim, instanceTypes, capacityType)
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("cannot resolve zones for bulk insert, falling back", "error", err)
@@ -83,65 +79,26 @@ func (p *DefaultProvider) tryCreateViaBulkFlexibleInsert(
 	if len(podRanges) == 0 {
 		return nil, false, nil
 	}
-	podRange := podRanges[0]
 
-	instanceName := fmt.Sprintf("karpenter-%s", nodeClaim.Name)
-	type bulkAttempt struct {
-		zone  string
-		batch bulkCandidateBatch
-		price float64
+	launch := bulkLaunch{
+		nodeClass:      nodeClass,
+		nodeClaim:      nodeClaim,
+		sourceMetadata: sourceMetadata,
+		clusterConfig:  clusterConfig,
+		instanceName:   fmt.Sprintf("karpenter-%s", nodeClaim.Name),
+		capacityType:   capacityType,
+		podRange:       podRanges[0],
+		zones:          zones,
 	}
-	var attempts []bulkAttempt
-	for _, zone := range zones {
-		zoneReqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
-		zoneReqs[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(
-			karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType,
-		)
-		zoneReqs[corev1.LabelTopologyZone] = scheduling.NewRequirement(
-			corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zone,
-		)
-		zoneTypes := lo.Filter(instanceTypes, func(instanceType *cloudprovider.InstanceType, _ int) bool {
-			return !p.unavailableOfferings.IsUnavailable(instanceType.Name, zone, capacityType) &&
-				len(filterZonesByOfferings([]string{zone}, reqs, instanceType, capacityType)) > 0
-		})
-		sort.SliceStable(zoneTypes, func(i, j int) bool {
-			return offeringPriceInZone(zoneTypes[i], zoneReqs, zone) < offeringPriceInZone(zoneTypes[j], zoneReqs, zone)
-		})
-		for _, batch := range buildBulkCandidateBatches(zoneTypes, nodeClass, zoneReqs) {
-			attempts = append(attempts, bulkAttempt{zone: zone, batch: batch, price: offeringPriceInZone(batch.instanceTypes[0], zoneReqs, zone)})
-		}
-	}
-	sort.SliceStable(attempts, func(i, j int) bool {
-		return attempts[i].price < attempts[j].price
-	})
-	for _, attempt := range attempts {
-		primary := attempt.batch.instanceTypes[0]
-		ssdCount, err := resolveCreateSSDCount(primary)
-		if err != nil {
-			return nil, true, err
-		}
-		mt := p.instanceTypeProvider.GetMachineType(primary.Name)
-		launch, launchErr := p.resolveLaunchImage(ctx, nodeClass, primary)
-		if launchErr != nil {
-			log.FromContext(ctx).V(1).Info("cannot resolve launch image for bulk insert batch, skipping", "zone", attempt.zone, "error", launchErr)
-			continue
-		}
-		base, buildErr := p.buildInstance(ctx, nodeClaim, nodeClass, primary, sourceMetadata, clusterConfig, attempt.zone, instanceName, capacityType, mt, ssdCount, podRange, launch)
-		if buildErr != nil {
-			log.FromContext(ctx).V(1).Info("cannot render bulk insert batch, skipping", "zone", attempt.zone, "error", buildErr)
-			continue
-		}
-		bundled := lo.Map(attempt.batch.instanceTypes, func(instanceType *cloudprovider.InstanceType, _ int) string {
-			return instanceType.Name
-		})
-		resource := buildBulkInsertResource(instanceName, instancePropertiesFromInstance(base), attempt.batch.policy,
-			bulkLocationPolicy([]string{attempt.zone}, regionZones))
+	for _, batch := range groupBulkCandidates(p.renderBulkCandidates(ctx, launch, instanceTypes)) {
+		resource := buildBulkInsertResource(launch.instanceName, batch.properties, batch.flexibilityPolicy(),
+			bulkLocationPolicy(batch.zones, regionZones))
 		log.FromContext(ctx).Info("Creating instance via regional bulkInsert",
-			"instanceName", instanceName, "capacityType", capacityType, "region", p.region,
-			"candidateMachineTypes", bundled, "zones", []string{attempt.zone})
+			"instanceName", launch.instanceName, "capacityType", capacityType, "region", p.region,
+			"candidateMachineTypes", batch.machineTypes, "zones", batch.zones)
 
-		instance, err = p.createViaBulkFlexibleInsert(ctx, nodeClaim, resource, instanceName,
-			launch.SourceImage, capacityType)
+		instance, err = p.createViaBulkFlexibleInsert(ctx, nodeClaim, resource, launch.instanceName,
+			batch.imageID, capacityType)
 		if err == nil || isTerminalCreateError(err) || !cloudprovider.IsInsufficientCapacityError(err) {
 			return instance, true, err
 		}
@@ -281,175 +238,183 @@ func (p *DefaultProvider) bulkZones(
 	return zones, nil
 }
 
-type bulkCandidateBatch struct {
-	instanceTypes []*cloudprovider.InstanceType
-	policy        *compute.InstanceFlexibilityPolicy
+type bulkLaunch struct {
+	nodeClass      *v1alpha1.GCENodeClass
+	nodeClaim      *karpv1.NodeClaim
+	sourceMetadata *compute.Metadata
+	clusterConfig  *container.Cluster
+	instanceName   string
+	capacityType   string
+	podRange       string
+	zones          []string
 }
 
-func offeringPriceInZone(instanceType *cloudprovider.InstanceType, reqs scheduling.Requirements, zone string) float64 {
-	price := math.MaxFloat64
-	for _, offering := range instanceType.Offerings.Available() {
-		if reqs.Compatible(offering.Requirements, scheduling.AllowUndefinedWellKnownLabels) != nil ||
-			offering.Requirements.Get(corev1.LabelTopologyZone).Any() != zone {
-			continue
-		}
-		price = min(price, offering.Price)
-	}
-	return price
+// bulkCandidate is one machine type rendered for a bulk request, with the
+// eligible zones that offer it.
+type bulkCandidate struct {
+	machineType string
+	zones       []string
+	price       float64
+	imageID     string
+	properties  *compute.InstanceProperties
+	signature   string
 }
 
-func buildBulkCandidateBatches(
-	instanceTypes []*cloudprovider.InstanceType, nodeClass *v1alpha1.GCENodeClass, reqs scheduling.Requirements,
-) []bulkCandidateBatch {
-	seenNames := sets.NewString()
-	var candidates []*cloudprovider.InstanceType
-	var keys []string
+// renderBulkCandidates renders every launchable instance type with the
+// settings a request shared across machine types uses. Candidates whose
+// signatures match can be offered to GCE in one request.
+func (p *DefaultProvider) renderBulkCandidates(
+	ctx context.Context, launch bulkLaunch, instanceTypes []*cloudprovider.InstanceType,
+) []bulkCandidate {
+	reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(launch.nodeClaim.Spec.Requirements...)
+	var candidates []bulkCandidate
 	for _, instanceType := range instanceTypes {
-		key, ok := bulkCompatibilityKey(instanceType, nodeClass)
-		if !ok || seenNames.Has(instanceType.Name) {
+		zones := lo.Filter(launch.zones, func(zone string, _ int) bool {
+			return !p.unavailableOfferings.IsUnavailable(instanceType.Name, zone, launch.capacityType) &&
+				len(filterZonesByOfferings([]string{zone}, reqs, instanceType, launch.capacityType)) > 0
+		})
+		ssdCount, err := resolveCreateSSDCount(instanceType)
+		if len(zones) == 0 || err != nil || !supportsNodeClassDisks(instanceType, launch.nodeClass) {
 			continue
 		}
-		seenNames.Insert(instanceType.Name)
-		candidates = append(candidates, instanceType)
-		keys = append(keys, key)
-	}
-
-	var batches []bulkCandidateBatch
-	for len(candidates) > 0 {
-		key := keys[0]
-		segmentEnd := 1
-		for segmentEnd < len(candidates) && keys[segmentEnd] == key {
-			segmentEnd++
+		image, err := p.resolveLaunchImage(ctx, launch.nodeClass, instanceType)
+		if err != nil {
+			log.FromContext(ctx).V(1).Info("cannot resolve launch image for bulk insert, skipping",
+				"instanceType", instanceType.Name, "error", err)
+			continue
 		}
-		remaining := candidates[:segmentEnd]
-		for len(remaining) > 0 {
-			policy, bundled := buildInstanceFlexibilityPolicy(remaining, nodeClass, key, reqs)
-			if len(bundled) == 0 {
-				break
+		mt := p.instanceTypeProvider.GetMachineType(instanceType.Name)
+		// Attached GPU models are chosen per zone.
+		zoneSets := [][]string{zones}
+		if instanceTypeHasGPU(instanceType) {
+			zoneSets = lo.Chunk(zones, 1)
+		}
+		for _, zoneSet := range zoneSets {
+			built, err := p.buildInstance(ctx, launch.nodeClaim, launch.nodeClass, instanceType, launch.sourceMetadata,
+				launch.clusterConfig, zoneSet[0], launch.instanceName, launch.capacityType, mt, ssdCount, launch.podRange, image, true)
+			if err != nil {
+				log.FromContext(ctx).V(1).Info("cannot render bulk insert candidate, skipping",
+					"instanceType", instanceType.Name, "zone", zoneSet[0], "error", err)
+				continue
 			}
-			selectedNames := sets.NewString(bundled...)
-			selected := lo.Filter(remaining, func(instanceType *cloudprovider.InstanceType, _ int) bool {
-				return selectedNames.Has(instanceType.Name)
-			})
-			batches = append(batches, bulkCandidateBatch{instanceTypes: selected, policy: policy})
-			remaining = lo.Reject(remaining, func(instanceType *cloudprovider.InstanceType, _ int) bool {
-				return selectedNames.Has(instanceType.Name)
+			properties := instancePropertiesFromInstance(built)
+			signature, err := bulkSignature(properties, instanceType)
+			if err != nil {
+				continue
+			}
+			candidates = append(candidates, bulkCandidate{
+				machineType: instanceType.Name,
+				zones:       zoneSet,
+				price:       cheapestPriceInZones(instanceType, reqs, launch.capacityType, zoneSet),
+				imageID:     image.SourceImage,
+				properties:  properties,
+				signature:   signature,
 			})
 		}
-		candidates = candidates[segmentEnd:]
-		keys = keys[segmentEnd:]
 	}
-	return batches
+	return candidates
 }
 
-// bulkCompatibilityKey identifies instance types whose rendered properties are
-// interchangeable within one bulk request. The rendered body varies by
-// architecture, boot image and type-specific bootstrap metadata. Types with no
-// image or incompatible disks are excluded.
-func bulkCompatibilityKey(instanceType *cloudprovider.InstanceType, nodeClass *v1alpha1.GCENodeClass) (string, bool) {
-	ssdCount, err := resolveCreateSSDCount(instanceType)
+// bulkSignature identifies the request body a candidate needs. Minimum CPU
+// platform, advanced machine features and Confidential VM support differ by
+// machine family, so a node class that sets them keeps each family separate.
+func bulkSignature(properties *compute.InstanceProperties, instanceType *cloudprovider.InstanceType) (string, error) {
+	body, err := json.Marshal(properties)
 	if err != nil {
-		return "", false
+		return "", err
 	}
-	for _, disk := range nodeClass.Spec.Disks {
-		if disk.Category != "" && !disktype.SupportsDiskType(instanceType.Name, string(disk.Category)) {
-			return "", false
-		}
+	if properties.MinCpuPlatform != "" || properties.AdvancedMachineFeatures != nil || properties.ConfidentialInstanceConfig != nil {
+		return instanceFamily(instanceType) + "|" + string(body), nil
 	}
-	arch := "amd64"
-	if instanceType.Requirements.Get(corev1.LabelArchStable).Has(imagefamily.OSArchARM64Requirement) {
-		arch = "arm64"
-	}
-	image, found := lo.Find(nodeClass.Status.Images, func(image v1alpha1.Image) bool {
-		reqs := scheduling.NewNodeSelectorRequirements(image.Requirements...)
-		return reqs.Compatible(instanceType.Requirements, scheduling.AllowUndefinedWellKnownLabels) == nil
+	return string(body), nil
+}
+
+func supportsNodeClassDisks(instanceType *cloudprovider.InstanceType, nodeClass *v1alpha1.GCENodeClass) bool {
+	return lo.EveryBy(nodeClass.Spec.Disks, func(disk v1alpha1.Disk) bool {
+		return disk.Category == "" || disktype.SupportsDiskType(instanceType.Name, string(disk.Category))
 	})
-	if !found {
-		return "", false
-	}
-	diskLabels, _ := disktype.LabelsForInstanceType(instanceType.Name)
-	gpuLabels, gpuTaints := gpuInstanceMetadata(nodeClass, instanceType, instanceTypeHasGPU(instanceType))
-	var kubeReserved corev1.ResourceList
-	if instanceType.Overhead != nil {
-		kubeReserved = instanceType.Overhead.KubeReserved
-	}
-	metadataKey, _ := json.Marshal(struct {
-		MachineFamily string
-		KubeReserved  corev1.ResourceList
-		DiskLabels    map[string]string
-		GPULabels     map[string]string
-		GPUTaints     []corev1.Taint
-		SSDCount      int
-	}{
-		MachineFamily: instanceFamily(instanceType),
-		KubeReserved:  kubeReserved,
-		DiskLabels:    diskLabels,
-		GPULabels:     gpuLabels,
-		GPUTaints:     gpuTaints,
-		SSDCount:      ssdCount,
-	})
-	return fmt.Sprintf("%s|%s|%s", arch, image.SourceImage, metadataKey), true
 }
 
-func firstBulkCompatibleInstanceType(
-	instanceTypes []*cloudprovider.InstanceType, nodeClass *v1alpha1.GCENodeClass,
-) (*cloudprovider.InstanceType, string, bool) {
-	for _, instanceType := range instanceTypes {
-		if key, ok := bulkCompatibilityKey(instanceType, nodeClass); ok {
-			return instanceType, key, true
-		}
-	}
-	return nil, "", false
-}
-
-// buildInstanceFlexibilityPolicy turns the price-ordered candidates sharing
-// primaryKey into rank tiers by price, capped at GCE's type and selection limits.
-func buildInstanceFlexibilityPolicy(
-	instanceTypes []*cloudprovider.InstanceType, nodeClass *v1alpha1.GCENodeClass,
-	primaryKey string, reqs scheduling.Requirements,
-) (*compute.InstanceFlexibilityPolicy, []string) {
-	var tierPrices []float64
-	tierTypes := map[float64][]string{}
-	var bundled []string
-	bundledSet := sets.NewString()
-
-	for _, it := range instanceTypes {
-		if len(bundled) >= maxInstanceTypes {
-			break
-		}
-		key, ok := bulkCompatibilityKey(it, nodeClass)
-		if !ok || key != primaryKey || bundledSet.Has(it.Name) {
-			continue
-		}
-		price := cheapestOfferingPrice(it, reqs)
-		if _, seen := tierTypes[price]; !seen {
-			if len(tierPrices) >= maxInstanceSelections {
-				break
-			}
-			tierPrices = append(tierPrices, price)
-		}
-		tierTypes[price] = append(tierTypes[price], it.Name)
-		bundled = append(bundled, it.Name)
-		bundledSet.Insert(it.Name)
-	}
-
-	// instanceTypes is sorted cheapest-first, so tierPrices is ascending.
-	selections := make(map[string]compute.InstanceFlexibilityPolicyInstanceSelection, len(tierPrices))
-	for rank, price := range tierPrices {
-		selections[fmt.Sprintf("rank-%d", rank)] = compute.InstanceFlexibilityPolicyInstanceSelection{
-			MachineTypes: tierTypes[price],
-			Rank:         int64(rank),
-		}
-	}
-	return &compute.InstanceFlexibilityPolicy{InstanceSelections: selections}, bundled
-}
-
-func cheapestOfferingPrice(instanceType *cloudprovider.InstanceType, reqs scheduling.Requirements) float64 {
+func cheapestPriceInZones(instanceType *cloudprovider.InstanceType, reqs scheduling.Requirements, capacityType string, zones []string) float64 {
+	reqs = scheduling.NewRequirements(reqs.Values()...)
+	reqs[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType)
+	reqs[corev1.LabelTopologyZone] = scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zones...)
 	compatible := instanceType.Offerings.Available().Compatible(reqs)
 	if len(compatible) == 0 {
 		return math.MaxFloat64
 	}
 	return compatible.Cheapest().Price
+}
+
+// bulkBatch is one bulkInsert request: machine types that share a request
+// body, in ascending price tiers that become the flexibility policy's ranks.
+type bulkBatch struct {
+	properties   *compute.InstanceProperties
+	imageID      string
+	zones        []string
+	machineTypes []string
+	tiers        [][]string
+	tierPrices   []float64
+}
+
+// groupBulkCandidates groups candidates with the same signature into batches
+// within GCE's limits on machine types and instance selections, cheapest batch
+// first.
+func groupBulkCandidates(candidates []bulkCandidate) []*bulkBatch {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].price < candidates[j].price
+	})
+	var batches []*bulkBatch
+	open := map[string]*bulkBatch{}
+	for _, candidate := range candidates {
+		batch, ok := open[candidate.signature]
+		if !ok || !batch.accepts(candidate) {
+			batch = &bulkBatch{properties: candidate.properties, imageID: candidate.imageID}
+			open[candidate.signature] = batch
+			batches = append(batches, batch)
+		}
+		batch.add(candidate)
+	}
+	return batches
+}
+
+func (b *bulkBatch) accepts(candidate bulkCandidate) bool {
+	if lo.Contains(b.machineTypes, candidate.machineType) {
+		return true
+	}
+	if len(b.machineTypes) >= maxInstanceTypes {
+		return false
+	}
+	return len(b.tierPrices) < maxInstanceSelections || b.tierPrices[len(b.tierPrices)-1] == candidate.price
+}
+
+func (b *bulkBatch) add(candidate bulkCandidate) {
+	for _, zone := range candidate.zones {
+		if !lo.Contains(b.zones, zone) {
+			b.zones = append(b.zones, zone)
+		}
+	}
+	if lo.Contains(b.machineTypes, candidate.machineType) {
+		return
+	}
+	b.machineTypes = append(b.machineTypes, candidate.machineType)
+	if last := len(b.tierPrices) - 1; last >= 0 && b.tierPrices[last] == candidate.price {
+		b.tiers[last] = append(b.tiers[last], candidate.machineType)
+		return
+	}
+	b.tierPrices = append(b.tierPrices, candidate.price)
+	b.tiers = append(b.tiers, []string{candidate.machineType})
+}
+
+func (b *bulkBatch) flexibilityPolicy() *compute.InstanceFlexibilityPolicy {
+	selections := make(map[string]compute.InstanceFlexibilityPolicyInstanceSelection, len(b.tiers))
+	for rank, machineTypes := range b.tiers {
+		selections[fmt.Sprintf("rank-%d", rank)] = compute.InstanceFlexibilityPolicyInstanceSelection{
+			MachineTypes: machineTypes,
+			Rank:         int64(rank),
+		}
+	}
+	return &compute.InstanceFlexibilityPolicy{InstanceSelections: selections}
 }
 
 // instancePropertiesFromInstance maps a built instance onto the InstanceProperties
@@ -545,7 +510,7 @@ func (p *DefaultProvider) handleRegionOperationError(op *compute.Operation) erro
 
 // maxInstanceSelections is the GCE limit on instanceSelections in one
 // InstanceFlexibilityPolicy.
-const maxInstanceSelections = 10
+const maxInstanceSelections = 20
 
 // terminalCreateError marks a launch failure that no other candidate can fix,
 // such as an exhausted pod IP range shared by every machine type.
