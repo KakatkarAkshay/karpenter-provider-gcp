@@ -45,6 +45,8 @@ type fakeKubeClient struct {
 	deleted          []client.Object
 	nodeClaimListErr error
 	deleteErr        error
+	patched          []client.Object
+	patchErr         error
 }
 
 func (f *fakeKubeClient) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
@@ -65,6 +67,14 @@ func (f *fakeKubeClient) Delete(_ context.Context, obj client.Object, _ ...clien
 		return f.deleteErr
 	}
 	f.deleted = append(f.deleted, obj)
+	return nil
+}
+
+func (f *fakeKubeClient) Patch(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+	if f.patchErr != nil {
+		return f.patchErr
+	}
+	f.patched = append(f.patched, obj)
 	return nil
 }
 
@@ -335,11 +345,13 @@ func TestReconcile_PropagatesNodeClaimAPIErrors(t *testing.T) {
 
 	apiErr := errors.New("kubernetes API unavailable")
 	for _, tc := range []struct {
-		name    string
-		listErr error
-		delErr  error
+		name     string
+		listErr  error
+		delErr   error
+		patchErr error
 	}{
 		{name: "list", listErr: apiErr},
+		{name: "patch", patchErr: apiErr},
 		{name: "delete", delErr: apiErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -348,6 +360,7 @@ func TestReconcile_PropagatesNodeClaimAPIErrors(t *testing.T) {
 			kubeClient := preemptingNodeAndClaim(corev1.ConditionTrue)
 			kubeClient.nodeClaimListErr = tc.listErr
 			kubeClient.deleteErr = tc.delErr
+			kubeClient.patchErr = tc.patchErr
 			c := NewController(kubeClient, &fakeRecorder{}, unavailableofferings.NewUnavailableOfferings())
 
 			_, err := c.Reconcile(context.Background())
@@ -377,4 +390,49 @@ func TestHandleStoppingSpotInstances_IgnoresPreemptingConditionFalse(t *testing.
 	require.Empty(t, kubeClient.deleted)
 	require.Empty(t, recorder.events)
 	require.False(t, unavailableOfferings.IsUnavailable("n2d-standard-4", "us-central1-a", karpv1.CapacityTypeSpot))
+}
+
+func TestHandleStoppingSpotInstances_BoundsDrainByInterruptionDeadline(t *testing.T) {
+	t.Parallel()
+
+	deleting := metav1.Now()
+	for _, tc := range []struct {
+		name        string
+		deletedAt   *metav1.Time
+		existing    time.Duration
+		wantPatched bool
+		wantDeleted bool
+	}{
+		{name: "running node", wantPatched: true, wantDeleted: true},
+		{name: "already draining with a later deadline", deletedAt: &deleting, existing: 24 * time.Hour, wantPatched: true},
+		{name: "already draining with an earlier deadline", deletedAt: &deleting, existing: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			kubeClient := preemptingNodeAndClaim(corev1.ConditionTrue)
+			claim := &kubeClient.nodeClaims[0]
+			claim.Labels[karpv1.NodePoolLabelKey] = t.Name()
+			claim.DeletionTimestamp = tc.deletedAt
+			claim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 24 * time.Hour}
+			if tc.existing != 0 {
+				claim.Annotations = map[string]string{
+					karpv1.NodeClaimTerminationTimestampAnnotationKey: time.Now().Add(tc.existing).Format(time.RFC3339),
+				}
+			}
+			c := NewController(kubeClient, &fakeRecorder{}, unavailableofferings.NewUnavailableOfferings())
+
+			require.NoError(t, c.handleStoppingSpotInstances(context.Background()))
+
+			require.Equal(t, tc.wantDeleted, len(kubeClient.deleted) == 1)
+			if !tc.wantPatched {
+				require.Empty(t, kubeClient.patched)
+				return
+			}
+			require.Len(t, kubeClient.patched, 1)
+			deadline, err := time.Parse(time.RFC3339, kubeClient.patched[0].GetAnnotations()[karpv1.NodeClaimTerminationTimestampAnnotationKey])
+			require.NoError(t, err)
+			require.WithinDuration(t, time.Now().Add(interruptionDrainDeadline), deadline, 5*time.Second)
+		})
+	}
 }

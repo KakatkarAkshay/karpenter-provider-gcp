@@ -34,6 +34,10 @@ Nothing changes for clusters with Shielded GKE Nodes enabled: the `kubelet-nodep
 - New VMs carry a NodeClaim UID label and the claim records the VM ID in `karpenter.k8s.gcp/instance-numeric-id`. Claims and VMs created earlier have neither, so a legacy request for them stays pending, and an unlabelled VM is no longer adopted by a new claim (`InstanceIncarnationUnknown`). There is no backfill.
 - **Not validated** on real GKE: the legacy path (it has unit tests only), certificate rotation and drain-time re-enrollment. See [Proposal 0015](proposals/0015-gce-instance-bound-csr-approval.md).
 
+### Interrupted Spot nodes drain for at most 90 seconds
+
+When a Spot node is preempted or its kubelet reports a shutdown, its NodeClaim now gets a termination deadline of 90 seconds, also when the NodePool sets a longer `terminationGracePeriod` or none. Pods that `karpenter.sh/do-not-disrupt` or a PodDisruptionBudget keep on the node are deleted in time for that deadline instead of being cut off when the VM stops. A shorter `terminationGracePeriod` still applies. No action is needed, and no node is replaced. See [Spot preemption notice](docs/spot-preemption.md).
+
 ## v0.9.0
 
 ### Upgrading from v0.8.0 or earlier: CSR approval is restricted

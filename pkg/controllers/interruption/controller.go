@@ -48,6 +48,9 @@ const (
 	NodeConditionTypeGCESpotPreempting = "GCESpotPreempting"
 
 	InterruptionReason = "interruption"
+
+	// interruptionDrainDeadline leaves 30s of GCE's longest preemption notice (120s) for shutdown.
+	interruptionDrainDeadline = 90 * time.Second
 )
 
 // Controller is an GCP interruption controller.
@@ -119,7 +122,13 @@ func (c *Controller) cleanNodeClaimByInstanceName(ctx context.Context, instanceN
 	if err != nil {
 		return fmt.Errorf("getting node claim by node name: %w", err)
 	}
-	if nodeClaim == nil || !nodeClaim.DeletionTimestamp.IsZero() {
+	if nodeClaim == nil {
+		return nil
+	}
+	if err := nodeclaim.TightenTerminationTimestampAnnotation(ctx, c.kubeClient, nodeClaim, time.Now().Add(interruptionDrainDeadline)); err != nil {
+		return client.IgnoreNotFound(fmt.Errorf("setting drain deadline: %w", err))
+	}
+	if !nodeClaim.DeletionTimestamp.IsZero() {
 		return nil
 	}
 	zone := nodeClaim.Labels[corev1.LabelTopologyZone]

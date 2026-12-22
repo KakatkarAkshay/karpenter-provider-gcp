@@ -13,6 +13,8 @@ Two pieces, and they are useful independently:
 
 Karpenter's interruption controller watches for `GCESpotPreempting=True` and immediately deletes the NodeClaim, which starts the drain. It also marks that instance type and zone unavailable for a while, so replacement capacity is not requested from the same place GCE just reclaimed.
 
+The drain is given at most 90 seconds, even when the NodePool sets a longer `terminationGracePeriod` or the node was already draining. Pods still on the node are deleted in time to use their own `terminationGracePeriodSeconds` before that deadline, including pods with the `karpenter.sh/do-not-disrupt` annotation or a blocking PodDisruptionBudget. A shorter `terminationGracePeriod` still applies.
+
 Without the detector, nothing reads the metadata key and setting `preemptionNoticeDuration` on its own changes nothing that Karpenter can see.
 
 ## Enabling it
