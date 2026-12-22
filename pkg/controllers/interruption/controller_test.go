@@ -436,3 +436,36 @@ func TestHandleStoppingSpotInstances_BoundsDrainByInterruptionDeadline(t *testin
 		})
 	}
 }
+
+func TestDrainDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		grace     *metav1.Duration
+		deletedAt *metav1.Time
+		want      time.Duration
+	}{
+		{name: "no grace period", want: interruptionDrainDeadline},
+		{name: "longer grace period", grace: &metav1.Duration{Duration: 24 * time.Hour}, want: interruptionDrainDeadline},
+		{name: "shorter grace period", grace: &metav1.Duration{Duration: 30 * time.Second}, want: 30 * time.Second},
+		{
+			name:      "shorter grace period already running",
+			grace:     &metav1.Duration{Duration: 30 * time.Second},
+			deletedAt: &metav1.Time{Time: now.Add(-10 * time.Second)},
+			want:      20 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			nodeClaim := &karpv1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: tc.deletedAt},
+				Spec:       karpv1.NodeClaimSpec{TerminationGracePeriod: tc.grace},
+			}
+
+			require.Equal(t, now.Add(tc.want), drainDeadline(nodeClaim, now))
+		})
+	}
+}

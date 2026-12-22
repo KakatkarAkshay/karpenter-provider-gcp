@@ -1094,6 +1094,12 @@ func (e *Environment) DeleteNodePool(ctx context.Context, name string) {
 	}
 }
 
+// DeleteNodeClaim starts draining the NodeClaim's node and does not wait for its removal.
+func (e *Environment) DeleteNodeClaim(ctx context.Context, name string) {
+	err := e.DynamicClient.Resource(nodeClaimGVR).Delete(ctx, name, metav1.DeleteOptions{})
+	Expect(err).NotTo(HaveOccurred(), "deleting NodeClaim %s", name)
+}
+
 // DeleteNodeClass ignores 404 so callers need not check existence first.
 func (e *Environment) DeleteNodeClass(ctx context.Context, name string) {
 	err := e.DynamicClient.Resource(gceNodeClassGVR).Delete(ctx, name, metav1.DeleteOptions{})

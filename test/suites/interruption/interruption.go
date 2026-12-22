@@ -32,7 +32,10 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/test/pkg/environment"
 )
 
-const nodeConditionTypeGCESpotPreempting = "GCESpotPreempting"
+const (
+	nodeConditionTypeGCESpotPreempting = "GCESpotPreempting"
+	preemptionNotice                   = 120 * time.Second
+)
 
 var env *environment.Environment
 var _ = BeforeEach(func() { env = environment.Current() })
@@ -74,6 +77,56 @@ var _ = Describe("Interruption", Label("suite:interruption"), func() {
 		Expect(env.WaitForNodeRemoval(ctx, originalNodeName)).To(Succeed())
 		originalNodeName = ""
 		Expect(env.WaitForVMDeletion(ctx, originalNode.Spec.ProviderID)).To(Succeed())
+	}, SpecTimeout(environment.ReplacementTimeout+environment.NodeCleanupTimeout))
+
+	It("should stop a protected pod on a draining Spot node when it is preempted", func(ctx SpecContext) {
+		name := environment.TestPrefix(karpv1.ArchitectureAmd64, karpv1.CapacityTypeSpot, "interruption-protected") + "-" + environment.UniqueSuffix()
+
+		var originalNodeName string
+		DeferCleanup(func(ctx context.Context) {
+			env.DeleteDeployment(ctx, name)
+			env.DeleteNodePool(ctx, name)
+			env.DeleteNodeClass(ctx, name)
+			if originalNodeName != "" {
+				_ = env.WaitForNodeRemoval(ctx, originalNodeName)
+			}
+		})
+
+		env.CreateNodeClass(ctx, name, gcpv1alpha1.ImageFamilyContainerOptimizedOS)
+		env.CreateNodePool(ctx, name, name, environment.TestCase{
+			CapacityType:  karpv1.CapacityTypeSpot,
+			Arch:          karpv1.ArchitectureAmd64,
+			InstanceTypes: []string{"n2-standard-2"},
+		})
+		env.CreateDeploymentWithOptions(ctx, name, name, name, karpv1.ArchitectureAmd64, environment.DeploymentOptions{
+			Annotations: map[string]string{karpv1.DoNotDisruptAnnotationKey: "true"},
+		})
+
+		protectedPod := env.WaitForRunningPod(ctx, name)
+		originalNodeName = protectedPod.Spec.NodeName
+		nodeClaim, err := env.GetNodeClaimForNode(ctx, originalNodeName)
+		Expect(err).NotTo(HaveOccurred())
+
+		env.DeleteNodeClaim(ctx, nodeClaim.GetName())
+		Consistently(func(g Gomega) {
+			pod, err := env.KubeClient.CoreV1().Pods(protectedPod.Namespace).Get(ctx, protectedPod.Name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pod.DeletionTimestamp).To(BeNil(), "a protected pod must hold a drain without a deadline")
+		}).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(environment.DefaultPollInterval).Should(Succeed())
+
+		setNodeCondition(ctx, originalNodeName, nodeConditionTypeGCESpotPreempting, corev1.ConditionTrue)
+
+		Eventually(func(g Gomega) {
+			pod, err := env.KubeClient.CoreV1().Pods(protectedPod.Namespace).Get(ctx, protectedPod.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pod.DeletionTimestamp).NotTo(BeNil(), "the protected pod must stop within the preemption notice")
+		}).WithContext(ctx).WithTimeout(preemptionNotice).WithPolling(environment.DefaultPollInterval).Should(Succeed())
+
+		Expect(env.WaitForNodeRemoval(ctx, originalNodeName)).To(Succeed())
+		originalNodeName = ""
 	}, SpecTimeout(environment.ReplacementTimeout+environment.NodeCleanupTimeout))
 })
 

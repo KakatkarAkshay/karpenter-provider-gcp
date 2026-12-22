@@ -125,7 +125,7 @@ func (c *Controller) cleanNodeClaimByInstanceName(ctx context.Context, instanceN
 	if nodeClaim == nil {
 		return nil
 	}
-	if err := nodeclaim.TightenTerminationTimestampAnnotation(ctx, c.kubeClient, nodeClaim, time.Now().Add(interruptionDrainDeadline)); err != nil {
+	if err := nodeclaim.TightenTerminationTimestampAnnotation(ctx, c.kubeClient, nodeClaim, drainDeadline(nodeClaim, time.Now())); err != nil {
 		return client.IgnoreNotFound(fmt.Errorf("setting drain deadline: %w", err))
 	}
 	if !nodeClaim.DeletionTimestamp.IsZero() {
@@ -142,6 +142,22 @@ func (c *Controller) cleanNodeClaimByInstanceName(ctx context.Context, instanceN
 	}
 
 	return nil
+}
+
+// drainDeadline is the earlier of the interruption deadline and the end of the NodeClaim's own terminationGracePeriod.
+func drainDeadline(nodeClaim *karpv1.NodeClaim, now time.Time) time.Time {
+	deadline := now.Add(interruptionDrainDeadline)
+	if nodeClaim.Spec.TerminationGracePeriod == nil {
+		return deadline
+	}
+	drainStart := now
+	if !nodeClaim.DeletionTimestamp.IsZero() {
+		drainStart = nodeClaim.DeletionTimestamp.Time
+	}
+	if graceEnd := drainStart.Add(nodeClaim.Spec.TerminationGracePeriod.Duration); graceEnd.Before(deadline) {
+		return graceEnd
+	}
+	return deadline
 }
 
 func (c *Controller) Register(_ context.Context, m manager.Manager) error {
