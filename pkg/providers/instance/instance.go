@@ -91,6 +91,8 @@ type insufficientCapacityDetails struct {
 	structuredReason string
 	message          string
 	operation        string
+	// zonesAvailable are the zones GCE reported to have capacity for the rejected request.
+	zonesAvailable []string
 }
 
 type Provider interface {
@@ -269,6 +271,7 @@ func extractOperationInsufficientCapacityDetails(op *compute.Operation) (insuffi
 		}
 		if details.structuredReason == "" && detail.ErrorInfo != nil {
 			details.structuredReason = detail.ErrorInfo.Reason
+			details.zonesAvailable = parseZonesAvailable(detail.ErrorInfo.Metadatas["zonesAvailable"])
 		}
 		if detail.LocalizedMessage != nil && detail.LocalizedMessage.Message != "" {
 			details.message = detail.LocalizedMessage.Message
@@ -278,6 +281,16 @@ func extractOperationInsufficientCapacityDetails(op *compute.Operation) (insuffi
 		details.message = details.code
 	}
 	return details, true
+}
+
+func parseZonesAvailable(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return lo.FilterMap(strings.Split(value, ","), func(zone string, _ int) (string, bool) {
+		zone = strings.TrimSpace(zone)
+		return zone, zone != ""
+	})
 }
 
 func extractInsertInsufficientCapacityDetails(err error) (insufficientCapacityDetails, bool) {
@@ -324,8 +337,8 @@ func newInsufficientCapacityError(instanceType, zone, capacityType string, ttl t
 		status = "unsupported configuration"
 	}
 	return cloudprovider.NewInsufficientCapacityError(fmt.Errorf(
-		"%s %s/%s %s %s (%s): %s",
-		instanceType, capacityType, zone, status, ttl, strings.Join(gceDetails, ", "), details.message,
+		"%s %s/%s %s %s (%s): %w",
+		instanceType, capacityType, zone, status, ttl, strings.Join(gceDetails, ", "), &insufficientCapacityError{details: details},
 	))
 }
 
@@ -620,16 +633,13 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 			errs = append(errs, err)
 			continue
 		}
-		instance, zone, err := p.tryCreateInstance(ctx, nodeClass, nodeClaim, instanceType, capacityType, *attemptedZones, freeIPs)
-		if zone != "" && !lo.Contains(*attemptedZones, zone) {
-			*attemptedZones = append(*attemptedZones, zone)
-		}
+		instance, zone, typeErrs, err := p.tryCreateInstanceInZones(ctx, nodeClass, nodeClaim, instanceType, capacityType, attemptedZones, freeIPs)
 		if err != nil {
-			if retryableErr, ok := errors.AsType[*retryableError](err); ok {
-				errs = append(errs, retryableErr.err)
-				continue
-			}
 			return nil, nil, err
+		}
+		errs = append(errs, typeErrs...)
+		if instance == nil {
+			continue
 		}
 
 		// we could wait for the node to be present in kubernetes api via csr sign up
@@ -673,19 +683,42 @@ func (e *retryableError) Error() string {
 	return e.err.Error()
 }
 
-func (p *DefaultProvider) tryCreateInstance(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType, capacityType string, attemptedZones []string, freeIPs map[string]int64) (*compute.Instance, string, error) {
-	mt := p.instanceTypeProvider.GetMachineType(instanceType.Name)
-
+// tryCreateInstanceInZones launches one instance type. When GCE rejects a zone for lack of capacity
+// and names zones that have it, the same type is retried there before a more expensive type is tried.
+// It returns the retryable errors, with a nil instance when the type could not be launched.
+func (p *DefaultProvider) tryCreateInstanceInZones(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType, capacityType string, attemptedZones *[]string, freeIPs map[string]int64) (*compute.Instance, string, []error, error) {
 	ssdCount, err := resolveCreateSSDCount(instanceType)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 
 	zone, err := p.selectZone(ctx, nodeClaim, instanceType, capacityType)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to select zone for instance type", "instanceType", instanceType.Name)
-		return nil, "", &retryableError{err}
+		return nil, "", []error{err}, nil
 	}
+
+	var errs []error
+	var rejectedZones []string
+	for zone != "" {
+		instance, effectiveZone, err := p.tryCreateInstance(ctx, nodeClass, nodeClaim, instanceType, zone, capacityType, ssdCount, *attemptedZones, freeIPs)
+		if err == nil {
+			return instance, effectiveZone, errs, nil
+		}
+		retryableErr, ok := errors.AsType[*retryableError](err)
+		if !ok {
+			return nil, "", nil, err
+		}
+		errs = append(errs, retryableErr.err)
+		rejectedZones = append(rejectedZones, zone)
+		*attemptedZones = lo.Uniq(append(*attemptedZones, zone))
+		zone = p.selectZoneWithCapacity(ctx, nodeClaim, instanceType, capacityType, retryableErr.err, rejectedZones)
+	}
+	return nil, "", errs, nil
+}
+
+func (p *DefaultProvider) tryCreateInstance(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType, zone, capacityType string, ssdCount int, attemptedZones []string, freeIPs map[string]int64) (*compute.Instance, string, error) {
+	mt := p.instanceTypeProvider.GetMachineType(instanceType.Name)
 
 	sourceMetadata, err := p.nodePoolTemplateProvider.GetSourceTemplateMetadata(ctx)
 	if err != nil {
@@ -1001,8 +1034,9 @@ func randomZone(zones []string) string {
 	return zones[randomIndex.Int64()]
 }
 
-func cheapestCompatibleZone(zones []string, reqs scheduling.Requirements, offerings cloudprovider.Offerings) string {
-	cheapestZone := ""
+// cheapestCompatibleZones returns every zone that shares the lowest price.
+func cheapestCompatibleZones(zones []string, reqs scheduling.Requirements, offerings cloudprovider.Offerings) []string {
+	var cheapestZones []string
 	cheapestPrice := math.MaxFloat64
 	zonesSet := sets.NewString(zones...)
 	for _, offering := range offerings {
@@ -1010,15 +1044,15 @@ func cheapestCompatibleZone(zones []string, reqs scheduling.Requirements, offeri
 			continue
 		}
 		zone := offering.Requirements.Get(corev1.LabelTopologyZone).Any()
-		if !zonesSet.Has(zone) {
+		if !zonesSet.Has(zone) || offering.Price > cheapestPrice {
 			continue
 		}
 		if offering.Price < cheapestPrice {
-			cheapestZone = zone
-			cheapestPrice = offering.Price
+			cheapestZones, cheapestPrice = nil, offering.Price
 		}
+		cheapestZones = append(cheapestZones, zone)
 	}
-	return cheapestZone
+	return cheapestZones
 }
 
 func hasOffering(offerings cloudprovider.Offerings, zone, capacityType string) bool {
@@ -1031,9 +1065,62 @@ func hasOffering(offerings cloudprovider.Offerings, zone, capacityType string) b
 func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 	instanceType *cloudprovider.InstanceType, capacityType string,
 ) (string, error) {
-	zones, err := p.gkeProvider.ResolveClusterZones(ctx)
+	zones, err := p.eligibleZones(ctx, nodeClaim, instanceType, capacityType)
 	if err != nil {
 		return "", err
+	}
+	zone := pickZone(zones, nodeClaim, instanceType, capacityType)
+	if zone == "" {
+		return "", cloudprovider.NewInsufficientCapacityError(
+			fmt.Errorf("instance type %s has no %s offering compatible with the NodeClaim", instanceType.Name, capacityType))
+	}
+	return zone, nil
+}
+
+// selectZoneWithCapacity returns an eligible zone that GCE named as having capacity when it rejected
+// the previous attempt, or "" when there is none.
+func (p *DefaultProvider) selectZoneWithCapacity(ctx context.Context, nodeClaim *karpv1.NodeClaim,
+	instanceType *cloudprovider.InstanceType, capacityType string, launchErr error, rejectedZones []string,
+) string {
+	capacityErr, ok := errors.AsType[*insufficientCapacityError](launchErr)
+	if !ok || len(capacityErr.details.zonesAvailable) == 0 {
+		return ""
+	}
+	zones, err := p.eligibleZones(ctx, nodeClaim, instanceType, capacityType)
+	if err != nil {
+		return ""
+	}
+	zones = lo.Without(lo.Intersect(zones, capacityErr.details.zonesAvailable), rejectedZones...)
+	if len(zones) == 0 {
+		return ""
+	}
+	zone := pickZone(zones, nodeClaim, instanceType, capacityType)
+	log.FromContext(ctx).Info("retrying instance type in a zone GCE reported to have capacity",
+		"instanceType", instanceType.Name, "zone", zone, "capacityType", capacityType)
+	return zone
+}
+
+// pickZone spreads launches over the zones that satisfy the requirements. Spot launches use only the
+// cheapest zones.
+func pickZone(zones []string, nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType, capacityType string) string {
+	if capacityType != karpv1.CapacityTypeOnDemand {
+		reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
+		zones = cheapestCompatibleZones(zones, reqs, instanceType.Offerings)
+	}
+	if len(zones) == 0 {
+		return ""
+	}
+	return randomZone(zones)
+}
+
+// eligibleZones returns the cluster zones that the NodeClaim allows, that offer the instance type, and
+// that are not marked unavailable.
+func (p *DefaultProvider) eligibleZones(ctx context.Context, nodeClaim *karpv1.NodeClaim,
+	instanceType *cloudprovider.InstanceType, capacityType string,
+) ([]string, error) {
+	zones, err := p.gkeProvider.ResolveClusterZones(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	configuredZones := append([]string(nil), zones...)
@@ -1042,7 +1129,7 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 
 	// If no zones remain after applying requirements, fail fast.
 	if len(zones) == 0 {
-		return "", fmt.Errorf("no zones match topology requirement %q; requested zones %s, configured GKE cluster locations %s",
+		return nil, fmt.Errorf("no zones match topology requirement %q; requested zones %s, configured GKE cluster locations %s",
 			corev1.LabelTopologyZone, strings.Join(requestedZones(reqs), ","), strings.Join(configuredZones, ","))
 	}
 
@@ -1054,7 +1141,7 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 		return !p.unavailableOfferings.IsUnavailable(instanceType.Name, z, capacityType)
 	})
 	if len(zones) == 0 {
-		return "", cloudprovider.NewInsufficientCapacityError(
+		return nil, cloudprovider.NewInsufficientCapacityError(
 			fmt.Errorf("all zones exhausted for instance type %s", instanceType.Name))
 	}
 
@@ -1063,17 +1150,11 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 		return hasOffering(instanceType.Offerings, z, capacityType)
 	})
 	if len(zones) == 0 {
-		return "", cloudprovider.NewInsufficientCapacityError(
+		return nil, cloudprovider.NewInsufficientCapacityError(
 			fmt.Errorf("instance type %s has no %s offering in the eligible zones", instanceType.Name, capacityType))
 	}
 
-	// For on-demand, randomly select a zone from those that satisfy the requirement,
-	// to spread load while still honoring topology constraints.
-	if capacityType == karpv1.CapacityTypeOnDemand {
-		return randomZone(zones), nil
-	}
-	// else for spot, choose the cheapest zone
-	return cheapestCompatibleZone(zones, reqs, instanceType.Offerings), nil
+	return zones, nil
 }
 
 func (p *DefaultProvider) renderDiskProperties(instanceType *cloudprovider.InstanceType,
