@@ -63,6 +63,12 @@ No configuration change is required.
 
 The controller now reuses the metadata it reads from the bootstrap source pool's instance template for 30 seconds per pool, and concurrent launches share one lookup. A node launched within 30 seconds after GKE changes the template, for example after a node pool upgrade or a credential rotation, can get the earlier metadata, including the earlier cluster CA certificate. This affects every cluster, but no action is required: the next launch after the 30 seconds reads the current template. If you rotate credentials, wait 30 seconds before you rely on new nodes to carry the rotated CA. Failed lookups are not cached, and existing nodes are not changed or replaced. See [Bootstrap pool selection](docs/bootstrap-pool.md).
 
+### Stockouts retry the same machine type in another zone; Spot launches spread over equal-priced zones
+
+When Compute Engine rejects an insert for lack of capacity and names zones that have it (`zonesAvailable`), Karpenter now retries the same machine type once in each named zone that the NodeClaim allows and that is not marked unavailable, before it tries the next, usually more expensive, machine type. A launch can spend one more failed insert (about 6 seconds) in each such zone. Spot launches also pick at random among the cheapest zones, as on-demand launches already do, where they used to take the first eligible zone by name. Spot prices are regional, so unconstrained Spot nodes spread over all eligible zones instead of landing in one. Everyone running Spot or hitting stockouts is affected, and existing nodes are not changed.
+
+Check this before upgrading: if pods that are not zone-constrained must stay in one zone, for example to avoid cross-zone traffic, set a `topology.kubernetes.io/zone` requirement on the NodePool or the pods. No other action is required.
+
 ## v0.9.0
 
 ### Upgrading from v0.8.0 or earlier: CSR approval is restricted

@@ -272,3 +272,28 @@ func TestSelectZone_SpotReturnsICEWhenNoOfferingIsCompatible(t *testing.T) {
 	zone, err := p.selectZone(context.Background(), nodeClaimIn("reserved"), it, karpv1.CapacityTypeSpot)
 	require.True(t, cloudprovider.IsInsufficientCapacityError(err), "zone=%q err=%v", zone, err)
 }
+
+func TestSelectZoneWithCapacity_FollowsOnlyStockoutHints(t *testing.T) {
+	t.Parallel()
+
+	const a, b = "us-central1-a", "us-central1-b"
+	p := &DefaultProvider{
+		gkeProvider:          &fakeGKEProvider{zones: []string{a, b}},
+		unavailableOfferings: unavailableofferings.NewUnavailableOfferings(),
+	}
+	it := zonalIT("n2-standard-4", 0.05, a, b)
+	launchErr := func(reason string) error {
+		return &insufficientCapacityError{details: insufficientCapacityDetails{structuredReason: reason, zonesAvailable: []string{b}}}
+	}
+
+	for reason, want := range map[string]string{
+		"resource_availability":      b,
+		"configuration_availability": "",
+		"":                           "",
+	} {
+		t.Run("reason="+reason, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, want, p.selectZoneWithCapacity(context.Background(), nodeClaimIn(karpv1.CapacityTypeSpot), it, karpv1.CapacityTypeSpot, launchErr(reason), []string{a}))
+		})
+	}
+}

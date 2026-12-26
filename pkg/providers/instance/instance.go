@@ -72,6 +72,10 @@ const (
 
 	instanceTerminationActionDelete = "DELETE"
 
+	// resourceAvailabilityReason is the ErrorInfo reason of a stockout. Only it names zones that have
+	// capacity; other capacity reasons, such as configuration_availability, do not.
+	resourceAvailabilityReason = "resource_availability"
+
 	// quotaExceededCode is the zone operation error code; Insert reports the same
 	// failure synchronously with quotaExceededReason.
 	quotaExceededCode   = "QUOTA_EXCEEDED"
@@ -1083,7 +1087,7 @@ func (p *DefaultProvider) selectZoneWithCapacity(ctx context.Context, nodeClaim 
 	instanceType *cloudprovider.InstanceType, capacityType string, launchErr error, rejectedZones []string,
 ) string {
 	capacityErr, ok := errors.AsType[*insufficientCapacityError](launchErr)
-	if !ok || len(capacityErr.details.zonesAvailable) == 0 {
+	if !ok || capacityErr.details.structuredReason != resourceAvailabilityReason || len(capacityErr.details.zonesAvailable) == 0 {
 		return ""
 	}
 	zones, err := p.eligibleZones(ctx, nodeClaim, instanceType, capacityType)
